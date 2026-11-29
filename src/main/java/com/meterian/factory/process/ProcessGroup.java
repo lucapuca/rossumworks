@@ -2,6 +2,8 @@ package com.meterian.factory.process;
 
 import java.io.IOException;
 import java.time.Duration;
+import java.util.HashMap;
+import java.util.Map;
 
 /** Ends all processes of a process group: TERM first, then KILL after a grace time. */
 public final class ProcessGroup {
@@ -14,16 +16,23 @@ public final class ProcessGroup {
     }
 
     public static void terminate(long groupId) {
-        signal("-TERM", groupId);
-        waitUntilEmpty(groupId);
-        if (isAlive(groupId)) {
-            signal("-KILL", groupId);
+        Map<String, String> environment = new HashMap<>(System.getenv());
+        ChildEnvironment.removeAnthropicCredentials(environment);
+        terminate(groupId, environment);
+    }
+
+    /** Gives only the specified environment to the signal command. */
+    public static void terminate(long groupId, Map<String, String> environment) {
+        signal("-TERM", groupId, environment);
+        waitUntilEmpty(groupId, environment);
+        if (isAlive(groupId, environment)) {
+            signal("-KILL", groupId, environment);
         }
     }
 
-    private static void waitUntilEmpty(long groupId) {
+    private static void waitUntilEmpty(long groupId, Map<String, String> environment) {
         long deadline = System.nanoTime() + GRACE.toNanos();
-        while (isAlive(groupId) && System.nanoTime() < deadline) {
+        while (isAlive(groupId, environment) && System.nanoTime() < deadline) {
             try {
                 Thread.sleep(POLL_MILLISECONDS);
             } catch (InterruptedException exception) {
@@ -33,16 +42,17 @@ public final class ProcessGroup {
         }
     }
 
-    private static boolean isAlive(long groupId) {
-        return signal("-0", groupId);
+    private static boolean isAlive(long groupId, Map<String, String> environment) {
+        return signal("-0", groupId, environment);
     }
 
-    private static boolean signal(String signal, long groupId) {
+    private static boolean signal(String signal, long groupId, Map<String, String> environment) {
         try {
             ProcessBuilder builder = new ProcessBuilder("kill", signal, "--", "-" + groupId)
                     .redirectErrorStream(true)
                     .redirectOutput(ProcessBuilder.Redirect.DISCARD);
-            ChildEnvironment.removeAnthropicCredentials(builder.environment());
+            builder.environment().clear();
+            builder.environment().putAll(environment);
             Process signaller = builder.start();
             return signaller.waitFor() == 0;
         } catch (IOException exception) {
