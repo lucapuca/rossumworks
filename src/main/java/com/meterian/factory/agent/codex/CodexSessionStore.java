@@ -7,16 +7,20 @@ import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.meterian.factory.agent.codex.CodexRunReport.Status;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 
 final class CodexSessionStore {
 
@@ -26,19 +30,37 @@ final class CodexSessionStore {
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
             .build();
 
-    private final Path directory;
+    private final CodexDirectory directory;
+    private final Path configuredDirectory;
+    private final PersistenceHook hook;
 
     CodexSessionStore(Path directory) throws IOException {
-        var privatePermissions = PosixFilePermissions.fromString("rwx------");
-        Files.createDirectories(directory, PosixFilePermissions.asFileAttribute(privatePermissions));
-        this.directory = directory.toRealPath();
-        if (!Files.getPosixFilePermissions(this.directory).equals(privatePermissions)) {
-            throw new IOException("The Codex mapping directory must have mode 0700.");
-        }
+        this(directory, stage -> { });
     }
 
-    Path directory() {
+    CodexSessionStore(Path directory, PersistenceHook hook) throws IOException {
+        configuredDirectory = directory.toAbsolutePath();
+        if (Files.notExists(configuredDirectory)) {
+            CodexDirectory.readSafeParent(configuredDirectory.getParent());
+            try {
+                Files.createDirectory(configuredDirectory,
+                        PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+            } catch (FileAlreadyExistsException exception) {
+                // Another worker created the store. Verify it below.
+            }
+        }
+        this.directory = CodexDirectory.readPrivate(configuredDirectory);
+        this.hook = hook;
+    }
+
+    CodexDirectory directory() {
         return directory;
+    }
+
+    void revalidate() throws IOException {
+        if (!directory.sameDirectory(CodexDirectory.readPrivate(configuredDirectory))) {
+            throw new IOException("The Codex mapping directory changed.");
+        }
     }
 
     Optional<Mapping> find(UUID logicalId) throws IOException, InvalidMappingException {
@@ -57,25 +79,70 @@ final class CodexSessionStore {
         }
     }
 
-    /** Publishes the complete mapping in one operation and fails if the name already exists. */
-    boolean remember(UUID logicalId, Mapping mapping) throws IOException {
+    Publication remember(UUID logicalId, Mapping mapping, BooleanSupplier stopped) throws IOException {
         var document = JSON.createObjectNode()
-                .put("version", 1)
+                .put("version", 2)
                 .put("workspace", mapping.workspace().path().toString())
                 .put("workspaceFileKey", mapping.workspace().fileKey())
-                .put("codexHome", mapping.codexHome().toString())
+                .put("codexHome", mapping.codexHome().path().toString())
+                .put("codexHomeFileKey", mapping.codexHome().fileKey())
                 .put("threadId", mapping.threadId().toString());
-        Path temporary = Files.createTempFile(directory, ".session-", ".tmp",
+        Path temporary = Files.createTempFile(directory.path(), ".session-", ".tmp",
                 PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+        Publication publication;
         try {
-            Files.write(temporary, JSON.writeValueAsBytes(document));
-            Files.createLink(mappingPath(logicalId), temporary);
-            return true;
-        } catch (FileAlreadyExistsException exception) {
-            return false;
+            ByteBuffer content = ByteBuffer.wrap(JSON.writeValueAsBytes(document));
+            try (FileChannel channel = FileChannel.open(temporary, StandardOpenOption.WRITE)) {
+                while (content.hasRemaining()) {
+                    channel.write(content);
+                }
+                hook.at(Stage.FORCE_CONTENTS);
+                channel.force(true);
+            }
+            hook.at(Stage.BEFORE_LINK);
+            publication = stopped.getAsBoolean() ? Publication.SKIPPED : publish(logicalId, temporary);
         } finally {
-            Files.deleteIfExists(temporary);
+            try {
+                hook.at(Stage.CLEANUP);
+                Files.deleteIfExists(temporary);
+            } catch (IOException ignored) {
+                // A private temporary file cannot serve as a mapping.
+            }
         }
+        return publication;
+    }
+
+    private Publication publish(UUID logicalId, Path temporary) {
+        try {
+            hook.at(Stage.LINK);
+            Files.createLink(mappingPath(logicalId), temporary);
+        } catch (FileAlreadyExistsException exception) {
+            return Publication.EXISTS;
+        } catch (IOException exception) {
+            return Publication.UNCERTAIN;
+        }
+        try {
+            hook.at(Stage.SYNC_DIRECTORY);
+            syncDirectory(directory.path());
+            return Publication.DURABLE;
+        } catch (IOException exception) {
+            return Publication.UNCERTAIN;
+        }
+    }
+
+    static void syncDirectory(Path directory) throws IOException {
+        try (FileChannel channel = FileChannel.open(directory, StandardOpenOption.READ)) {
+            channel.force(true);
+        }
+    }
+
+    enum Publication { SKIPPED, EXISTS, DURABLE, UNCERTAIN }
+
+    enum Stage { FORCE_CONTENTS, BEFORE_LINK, LINK, SYNC_DIRECTORY, CLEANUP }
+
+    @FunctionalInterface
+    interface PersistenceHook {
+        void at(Stage stage) throws IOException;
     }
 
     static Optional<UUID> parseThreadId(String value) {
@@ -97,12 +164,13 @@ final class CodexSessionStore {
         try {
             JsonNode document = JSON.readTree(bytes);
             if (document == null || !document.isObject() || !document.path("version").isInt()
-                    || document.path("version").intValue() != 1) {
+                    || document.path("version").intValue() != 2) {
                 throw new InvalidMappingException();
             }
-            Workspace workspace = new Workspace(readAbsolutePath(document, "workspace"),
+            CodexDirectory workspace = new CodexDirectory(readAbsolutePath(document, "workspace"),
                     readText(document, "workspaceFileKey"));
-            Path codexHome = readAbsolutePath(document, "codexHome");
+            CodexDirectory codexHome = new CodexDirectory(readAbsolutePath(document, "codexHome"),
+                    readText(document, "codexHomeFileKey"));
             UUID threadId = parseThreadId(readText(document, "threadId")).orElseThrow(InvalidMappingException::new);
             return new Mapping(workspace, codexHome, threadId);
         } catch (IOException | InvalidPathException exception) {
@@ -127,29 +195,19 @@ final class CodexSessionStore {
     }
 
     private Path mappingPath(UUID logicalId) {
-        return directory.resolve(logicalId + ".json");
+        return directory.path().resolve(logicalId + ".json");
     }
 
-    record Mapping(Workspace workspace, Path codexHome, UUID threadId) {
-        Optional<Status> verify(Workspace requestedWorkspace, Path requestedHome) {
-            if (!workspace.path().equals(requestedWorkspace.path())) {
-                return Optional.of(Status.WORKSPACE_MISMATCH);
+    record Mapping(CodexDirectory workspace, CodexDirectory codexHome, UUID threadId) {
+        Optional<Status> verify(CodexDirectory requestedWorkspace, CodexDirectory requestedHome) {
+            if (!workspace.sameDirectory(requestedWorkspace)) {
+                return Optional.of(workspace.path().equals(requestedWorkspace.path())
+                        ? Status.STALE_MAPPING : Status.WORKSPACE_MISMATCH);
             }
-            if (!workspace.equals(requestedWorkspace) || !codexHome.equals(requestedHome)) {
+            if (!codexHome.sameDirectory(requestedHome)) {
                 return Optional.of(Status.STALE_MAPPING);
             }
             return Optional.empty();
-        }
-    }
-
-    record Workspace(Path path, String fileKey) {
-        static Workspace of(Path directory) throws IOException {
-            Path path = directory.toRealPath();
-            BasicFileAttributes attributes = Files.readAttributes(path, BasicFileAttributes.class);
-            if (!attributes.isDirectory() || attributes.fileKey() == null) {
-                throw new IOException("The Codex workspace has no directory identity.");
-            }
-            return new Workspace(path, attributes.fileKey().toString());
         }
     }
 

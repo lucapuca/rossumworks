@@ -1,10 +1,12 @@
 package com.meterian.factory.agent.codex;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.meterian.factory.agent.codex.CodexRunReport.Status;
 import com.meterian.factory.agent.codex.CodexRunner.ReasoningEffort;
 import com.meterian.factory.agent.codex.CodexRunner.Settings;
+import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -17,7 +19,9 @@ import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -39,7 +43,7 @@ class CodexRunnerTest {
             "cache_write_input_tokens":12,"output_tokens":33,"reasoning_output_tokens":7}}
             """.formatted(THREAD);
 
-    @TempDir
+    @TempDir(factory = CodexTestDirectory.class)
     Path temporary;
 
     private Path workspace;
@@ -51,7 +55,7 @@ class CodexRunnerTest {
     @BeforeEach
     void prepareRunner() throws Exception {
         workspace = Files.createDirectory(temporary.resolve("work tree")).toRealPath();
-        home = Files.createDirectory(temporary.resolve("codex home")).toRealPath();
+        home = privateDirectory(temporary.resolve("codex home"));
         mappings = temporary.resolve("mappings");
         Path executable = temporary.resolve("fake codex");
         try (InputStream script = getClass().getResourceAsStream("/codex/fake-codex.sh")) {
@@ -75,7 +79,7 @@ class CodexRunnerTest {
         assertThat(report.usage()).contains(new CodexRunReport.Usage(OptionalLong.of(101), OptionalLong.of(20),
                 OptionalLong.of(12), OptionalLong.of(33), OptionalLong.of(7)));
         assertThat(Files.readAllLines(workspace.resolve("arguments"))).containsExactly(
-                "exec", "--cd", workspace.toString(), "--sandbox", "workspace-write", "--config",
+                "exec", "--cd", workspace.toString(), "--sandbox", "read-only", "--config",
                 "approval_policy=\"never\"", "--config", "approvals_reviewer=\"user\"",
                 "--ignore-user-config", "--ignore-rules", "--json",
                 "--model=example-model", "--config", "model_reasoning_effort=\"high\"", "-");
@@ -285,7 +289,10 @@ class CodexRunnerTest {
 
         assertThat(start(logicalId).status()).isEqualTo(Status.SESSION_BUSY);
         assertThat(runner.cancel(logicalId)).isTrue();
-        assertThat(run.get(10, TimeUnit.SECONDS).status()).isEqualTo(Status.CANCELLED);
+        CodexRunReport report = run.get(10, TimeUnit.SECONDS);
+        assertThat(report.status()).isEqualTo(Status.CANCELLED);
+        assertThat(report.quarantined()).isTrue();
+        assertThat(start(UUID.randomUUID()).status()).isEqualTo(Status.WORKSPACE_QUARANTINED);
         assertChildStopped();
         assertThat(Files.readString(mappings.resolve(logicalId + ".json"))).contains(THREAD.toString());
         assertThat(runner.cancel(logicalId)).isFalse();
@@ -299,6 +306,7 @@ class CodexRunnerTest {
         CodexRunReport report = runner.start(UUID.randomUUID(), workspace, "prompt", Duration.ofSeconds(2));
 
         assertThat(report.status()).isEqualTo(Status.TIMED_OUT);
+        assertThat(report.quarantined()).isTrue();
         assertChildStopped();
     }
 
@@ -307,7 +315,7 @@ class CodexRunnerTest {
         fixture("events.jsonl", SUCCESS);
         fixture("orphan", "");
 
-        assertThat(start(UUID.randomUUID()).status()).isEqualTo(Status.SUCCESS);
+        assertThat(start(UUID.randomUUID()).quarantined()).isTrue();
         assertChildStopped();
     }
 
@@ -316,6 +324,7 @@ class CodexRunnerTest {
         String event = "{\"type\":\"future.event\",\"payload\":\"" + "x".repeat(8192) + "\"}\n";
         fixture("events.jsonl", threadEvent(THREAD) + event.repeat(600) + COMPLETED);
         fixture("large-stderr", "");
+        fixture("pipe-pressure", "");
         String prompt = "prompt\n".repeat(300_000);
 
         CodexRunReport report = runner.start(UUID.randomUUID(), workspace, prompt, LIMIT);
@@ -333,6 +342,322 @@ class CodexRunnerTest {
 
         assertThat(report.status()).isEqualTo(Status.MALFORMED_OUTPUT);
         assertThat(report.threadId()).contains(THREAD);
+    }
+
+
+    @Test
+    void competingStartsAndResumesAcrossJvmsLoseBeforeLaunch() throws Exception {
+        for (String mode : List.of("start", "resume")) {
+            UUID id = UUID.randomUUID();
+            Path current = Files.createDirectory(workspace.resolveSibling(mode));
+            Files.writeString(current.resolve("events.jsonl"), SUCCESS);
+            if (mode.equals("resume")) {
+                assertThat(runner.start(id, current, "seed", LIMIT).status()).isEqualTo(Status.SUCCESS);
+            }
+            Files.writeString(current.resolve("block"), "");
+            Path alias = Files.createSymbolicLink(temporary.resolve(mode + "-alias"), current);
+            Process first = worker(mode, id, current, mappings);
+            try {
+                await(() -> Files.isRegularFile(current.resolve("child.pid")));
+                String owner = Files.readString(current.resolve("cli.pid"));
+                Path storeAlias = temporary.resolve("store-alias");
+                if (Files.notExists(storeAlias)) {
+                    Files.createSymbolicLink(storeAlias, mappings);
+                }
+                assertThat(workerStatus(worker(mode, id, alias, storeAlias))).isEqualTo("SESSION_BUSY");
+                assertThat(Files.readString(current.resolve("cli.pid"))).isEqualTo(owner);
+            } finally {
+                stopTestWorker(first, current);
+            }
+        }
+    }
+
+    @Test
+    void anAbruptWorkerDeathLeavesOtherSessionsInTheWorkspaceQuarantined() throws Exception {
+        UUID id = UUID.randomUUID();
+        fixture("events.jsonl", threadEvent(THREAD));
+        fixture("block", "");
+        Process worker = worker("start", id, workspace, mappings);
+        try {
+            await(() -> Files.isRegularFile(workspace.resolve("child.pid")));
+            worker.destroyForcibly();
+            assertThat(worker.waitFor(5, TimeUnit.SECONDS)).isTrue();
+
+            assertThat(workerStatus(worker("start", UUID.randomUUID(), workspace, mappings)))
+                    .isEqualTo("WORKSPACE_QUARANTINED");
+            Path previous = workspace.resolveSibling("previous");
+            Files.move(workspace, previous);
+            Files.createDirectory(workspace);
+            try {
+                assertThat(start(UUID.randomUUID()).status()).isEqualTo(Status.WORKSPACE_QUARANTINED);
+            } finally {
+                Files.delete(workspace);
+                Files.move(previous, workspace);
+            }
+        } finally {
+            stopTestWorker(worker, workspace);
+        }
+    }
+
+    @Test
+    void cancellationBeforeTheLinkPreventsPublicationAndFencesRetries() throws Exception {
+        CountDownLatch readyToLink = new CountDownLatch(1);
+        CountDownLatch letPublisherContinue = new CountDownLatch(1);
+        runner = new CodexRunner(settings, mappings, System.getenv(), stage -> {
+            if (stage == CodexSessionStore.Stage.BEFORE_LINK) {
+                readyToLink.countDown();
+                try {
+                    if (!letPublisherContinue.await(5, TimeUnit.SECONDS)) {
+                        throw new IOException("Test did not release the publisher.");
+                    }
+                } catch (InterruptedException exception) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(exception);
+                }
+            }
+        }, Path.of("/bin/kill"));
+        UUID id = UUID.randomUUID();
+        fixture("events.jsonl", SUCCESS);
+        CompletableFuture<CodexRunReport> run = CompletableFuture.supplyAsync(() -> start(id));
+        try {
+            assertThat(readyToLink.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(runner.cancel(id)).isTrue();
+            assertThat(workerStatus(worker("start", id, workspace, mappings))).isEqualTo("SESSION_BUSY");
+        } finally {
+            letPublisherContinue.countDown();
+        }
+
+        assertThat(run.get(10, TimeUnit.SECONDS).status()).isEqualTo(Status.CANCELLED);
+        assertThat(mappings.resolve(id + ".json")).doesNotExist();
+        assertThat(start(id).status()).isEqualTo(Status.WORKSPACE_QUARANTINED);
+    }
+
+    @Test
+    void cancellationDuringLaunchFencesRetriesAndDiscardsTheLateProcess() throws Exception {
+        CountDownLatch launching = new CountDownLatch(1);
+        CountDownLatch allowStart = new CountDownLatch(1);
+        AtomicReference<Process> lateProcess = new AtomicReference<>();
+        runner = new CodexRunner(settings, mappings, System.getenv(), stage -> { }, Path.of("/bin/kill"), builder -> {
+            launching.countDown();
+            try {
+                if (!allowStart.await(5, TimeUnit.SECONDS)) {
+                    throw new IOException("The test did not release the launcher.");
+                }
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+                throw new IOException(exception);
+            }
+            Process process = builder.start();
+            lateProcess.set(process);
+            return process;
+        });
+        UUID id = UUID.randomUUID();
+        fixture("events.jsonl", SUCCESS);
+        CompletableFuture<CodexRunReport> run = CompletableFuture.supplyAsync(() -> start(id));
+        try {
+            assertThat(launching.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(runner.cancel(id)).isTrue();
+            CodexRunReport report = run.get(2, TimeUnit.SECONDS);
+            assertThat(report.status()).isEqualTo(Status.CANCELLED);
+            assertThat(report.quarantined()).isTrue();
+            assertThat(newRunner().start(UUID.randomUUID(), workspace, "retry", LIMIT).status())
+                    .isEqualTo(Status.WORKSPACE_QUARANTINED);
+        } finally {
+            allowStart.countDown();
+        }
+        await(() -> lateProcess.get() != null && !lateProcess.get().isAlive());
+        assertThat(mappings.resolve(id + ".json")).doesNotExist();
+    }
+
+    @Test
+    void callerInterruptionSurvivesShutdown() throws Exception {
+        UUID id = UUID.randomUUID();
+        fixture("events.jsonl", threadEvent(THREAD));
+        fixture("block", "");
+        CompletableFuture<CodexRunReport> result = new CompletableFuture<>();
+        Thread caller = Thread.ofVirtual().start(() -> {
+            CodexRunReport report = start(id);
+            if (Thread.currentThread().isInterrupted()) {
+                result.complete(report);
+            } else {
+                result.completeExceptionally(new AssertionError("The caller lost its interrupt status."));
+            }
+        });
+        await(() -> Files.isRegularFile(workspace.resolve("child.pid")));
+
+        caller.interrupt();
+
+        CodexRunReport report = result.get(10, TimeUnit.SECONDS);
+        assertThat(report.status()).isEqualTo(Status.CANCELLED);
+        assertThat(report.quarantined()).isTrue();
+    }
+
+    @Test
+    void refusesRetriesAfterPublicationWithUncertainDurability() throws Exception {
+        runner = new CodexRunner(settings, mappings, System.getenv(), stage -> {
+            if (stage == CodexSessionStore.Stage.SYNC_DIRECTORY) {
+                throw new IOException("Injected directory sync failure.");
+            }
+        }, Path.of("/bin/kill"));
+        UUID id = UUID.randomUUID();
+        fixture("events.jsonl", SUCCESS);
+
+        CodexRunReport report = start(id);
+
+        assertThat(report.status()).isEqualTo(Status.PERSISTENCE_UNCERTAIN);
+        assertThat(report.quarantined()).isTrue();
+        assertThat(mappings.resolve(id + ".json")).isRegularFile();
+        assertThat(newRunner().resume(id, workspace, "continue", LIMIT).status()).isEqualTo(Status.WORKSPACE_QUARANTINED);
+    }
+
+    @Test
+    void cancelsADetachedTermResistantChildAndQuarantinesTheWorkspace() throws Exception {
+        UUID id = UUID.randomUUID();
+        fixture("events.jsonl", threadEvent(THREAD));
+        fixture("detached", "");
+        CompletableFuture<CodexRunReport> run = CompletableFuture.supplyAsync(() -> start(id));
+        await(() -> Files.isRegularFile(workspace.resolve("child.pid")));
+        long pid = Long.parseLong(Files.readString(workspace.resolve("child.pid")).strip());
+        try {
+            assertThat(runner.cancel(id)).isTrue();
+            assertThat(run.get(10, TimeUnit.SECONDS).quarantined()).isTrue();
+            await(() -> ProcessHandle.of(pid).map(handle -> !handle.isAlive()).orElse(true));
+        } finally {
+            ProcessHandle.of(pid).ifPresent(ProcessHandle::destroyForcibly);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"exit 2", "while :; do :; done"})
+    void aFailedOrStalledSignalHelperCannotReportACleanExit(String script) throws Exception {
+        Path helper = Files.writeString(temporary.resolve("signal"), "#!/bin/sh\n" + script + "\n");
+        Files.setPosixFilePermissions(helper, PosixFilePermissions.fromString("rwx------"));
+        runner = new CodexRunner(settings, mappings, System.getenv(), stage -> { }, helper);
+        fixture("events.jsonl", SUCCESS);
+
+        CodexRunReport report = start(UUID.randomUUID());
+
+        assertThat(report.status()).isEqualTo(Status.UNSAFE_CLEANUP);
+        assertThat(report.quarantined()).isTrue();
+    }
+
+    @Test
+    void rejectsAHomeReplacedAtTheSamePathBeforeOrAfterRunnerRestart() throws Exception {
+        UUID id = UUID.randomUUID();
+        fixture("events.jsonl", SUCCESS);
+        assertThat(start(id).status()).isEqualTo(Status.SUCCESS);
+        Files.move(home, home.resolveSibling("previous home"));
+        privateDirectory(home);
+        Files.delete(workspace.resolve("cli.pid"));
+
+        assertThat(resume(id).status()).isEqualTo(Status.UNSAFE_DIRECTORY);
+        assertThat(newRunner().resume(id, workspace, "continue", LIMIT).status()).isEqualTo(Status.STALE_MAPPING);
+        assertThat(workspace.resolve("cli.pid")).doesNotExist();
+    }
+
+    @Test
+    void rejectsUnsafeDirectoriesAndAcceptsAliasesToTheSameVerifiedIdentity() throws Exception {
+        UUID id = UUID.randomUUID();
+        fixture("events.jsonl", SUCCESS);
+        assertThat(start(id).status()).isEqualTo(Status.SUCCESS);
+        Path alias = Files.createSymbolicLink(temporary.resolve("workspace-alias"), workspace);
+        assertThat(runner.resume(id, alias, "continue", LIMIT).status()).isEqualTo(Status.SUCCESS);
+        assertThat(runner.start(UUID.randomUUID(), home, "test", LIMIT).status()).isEqualTo(Status.UNSAFE_DIRECTORY);
+        assertThat(runner.start(UUID.randomUUID(), temporary, "test", LIMIT).status()).isEqualTo(Status.UNSAFE_DIRECTORY);
+
+        Path homeAlias = Files.createSymbolicLink(temporary.resolve("home-alias"), home);
+        var aliasSettings = new Settings(settings.executable(), homeAlias, settings.model(), settings.reasoningEffort());
+        assertThat(new CodexRunner(aliasSettings, mappings).resume(id, alias, "continue", LIMIT).status())
+                .isEqualTo(Status.SUCCESS);
+        assertThatThrownBy(() -> new CodexRunner(aliasSettings, home.resolve("mappings")))
+                .isInstanceOf(IOException.class);
+        assertThatThrownBy(() -> new CodexRunner(settings, mappings, Map.of("TMPDIR", temporary.toString())))
+                .isInstanceOf(IOException.class);
+        Files.setPosixFilePermissions(home, PosixFilePermissions.fromString("rwxr-xr-x"));
+        assertThat(resume(id).status()).isEqualTo(Status.UNSAFE_DIRECTORY);
+    }
+
+    @Test
+    void rejectsStateUnderTheSystemTemporaryDirectory() throws Exception {
+        Path privateTemporary = Files.createTempDirectory(Path.of("/tmp"), "codex-state-");
+        try {
+            var temporarySettings = new Settings(settings.executable(), privateTemporary,
+                    settings.model(), settings.reasoningEffort());
+            assertThatThrownBy(() -> new CodexRunner(temporarySettings, mappings)).isInstanceOf(IOException.class);
+            assertThatThrownBy(() -> new CodexRunner(settings, privateTemporary.resolve("store")))
+                    .isInstanceOf(IOException.class);
+            assertThat(privateTemporary.resolve("store")).doesNotExist();
+        } finally {
+            Files.delete(privateTemporary);
+        }
+    }
+
+    @Test
+    void rejectsVersionOneWithoutFallingBackToAFreshSession() throws Exception {
+        UUID id = UUID.randomUUID();
+        fixture("events.jsonl", SUCCESS);
+        assertThat(start(id).status()).isEqualTo(Status.SUCCESS);
+        Path mapping = mappings.resolve(id + ".json");
+        Files.writeString(mapping, Files.readString(mapping).replace("\"version\":2", "\"version\":1"));
+        Files.delete(workspace.resolve("cli.pid"));
+
+        assertThat(resume(id).status()).isEqualTo(Status.INVALID_MAPPING);
+        assertThat(workspace.resolve("cli.pid")).doesNotExist();
+    }
+
+    @Test
+    void distinguishesTheExactStaleDiagnosticFromLookalikesAndScansAllOfStderr() throws Exception {
+        UUID id = UUID.randomUUID();
+        fixture("events.jsonl", SUCCESS);
+        assertThat(start(id).status()).isEqualTo(Status.SUCCESS);
+        fixture("large-stderr", "");
+        fixture("stale-thread", THREAD.toString());
+        assertThat(resume(id).status()).isEqualTo(Status.STALE_MAPPING);
+
+        fixture("stale-thread", OTHER_THREAD.toString());
+        assertThat(resume(id).status()).isEqualTo(Status.PROCESS_EXIT);
+    }
+
+    @Test
+    void aDiagnosticEmbeddedInOtherTextDoesNotMeanTheThreadIsStale() throws Exception {
+        UUID id = UUID.randomUUID();
+        fixture("events.jsonl", SUCCESS);
+        assertThat(start(id).status()).isEqualTo(Status.SUCCESS);
+        fixture("events.jsonl", "");
+        fixture("other-stderr", "warning: Error: thread/resume: thread/resume failed: no rollout found for thread id "
+                + THREAD + " (code -32600)\n");
+        fixture("exit-code", "1");
+        assertThat(resume(id).status()).isEqualTo(Status.PROCESS_EXIT);
+    }
+
+    private Process worker(String mode, UUID id, Path directory, Path store) throws IOException {
+        String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+        return new ProcessBuilder(java, "-cp", System.getProperty("surefire.test.class.path",
+                System.getProperty("java.class.path")), CodexTestWorker.class.getName(), mode,
+                settings.executable().toString(), home.toString(), store.toString(), id.toString(), directory.toString())
+                .redirectError(ProcessBuilder.Redirect.INHERIT).start();
+    }
+
+    private static String workerStatus(Process worker) throws Exception {
+        assertThat(worker.waitFor(10, TimeUnit.SECONDS)).isTrue();
+        assertThat(worker.exitValue()).isZero();
+        return new String(worker.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8).strip();
+    }
+
+    private static void stopTestWorker(Process worker, Path directory) throws Exception {
+        worker.destroyForcibly();
+        for (String name : List.of("cli.pid", "child.pid")) {
+            Path pidFile = directory.resolve(name);
+            if (Files.exists(pidFile)) {
+                long pid = Long.parseLong(Files.readString(pidFile).strip());
+                ProcessHandle.of(pid).ifPresent(ProcessHandle::destroyForcibly);
+            }
+        }
+    }
+
+    private static Path privateDirectory(Path path) throws IOException {
+        return Files.createDirectory(path, PosixFilePermissions.asFileAttribute(
+                PosixFilePermissions.fromString("rwx------"))).toRealPath();
     }
 
     private CodexRunner newRunner() throws Exception {

@@ -1,87 +1,138 @@
 # Offline Codex runner
 
-`CodexRunner` is an opt-in Java adapter. The worker starts its Claude sessions through `AgentRunner` as before.
-`PhaseRequest` carries Claude tool lists, and `PhaseRunner` sends `SessionReport` to the Claude usage and credential checks.
-The Codex adapter uses `CodexRunReport` for the facts that Codex supplies. It uses the shared process group launcher.
+`CodexRunner` is an opt-in Java adapter. The production worker uses Claude through `AgentRunner`.
+The Codex adapter uses `CodexRunReport` and shares the process group launcher.
 
 ## CLI contract
 
-The cloud CLI reports `0.172.0-alpha.2`. Its help and the source of both the alpha and stable `0.172.0` releases define this contract.
-The requested documentation URLs returned HTTP 403 through the cloud proxy.
-The tests use a fake executable and do not start Codex.
-
-A fresh run uses this command with the prompt on standard input.
+The contract uses the tagged `0.172.0` source and the cloud CLI help for `0.172.0-alpha.2`.
+A fresh run sends the prompt over stdin with these arguments.
 
 ```text
-codex exec --cd <workspace> --sandbox workspace-write --config 'approval_policy="never"' --config 'approvals_reviewer="user"' --ignore-user-config --ignore-rules --json -
+codex exec --cd <worktree> --sandbox read-only --config 'approval_policy="never"' --config 'approvals_reviewer="user"' --ignore-user-config --ignore-rules --json -
 ```
 
-A resume uses the same options in the same position. It replaces the final `-` with `resume <thread-uuid> -`.
-The sandbox and directory options go before `resume`.
-The approval options keep the approval policy set to `never` and prevent selection of automatic review by default.
-The caller can supply a model and a reasoning effort in trusted settings.
-
-The adapter reads the UUID in `thread.started` and the usage fields in `turn.completed`.
-It preserves missing usage and missing counts as unknown. It preserves zero counts that the CLI supplies.
-The pinned CLI can supply zero counts when it has no usage update.
-The adapter reads `turn.failed` as a failed turn. An `error` event can precede a retry.
-The adapter ignores other JSON objects that have a valid event type.
+A resume replaces the final `-` with `resume <provider-uuid> -`.
+Keep the options before `resume`. The caller supplies any model and reasoning settings.
+The adapter preserves missing usage and missing counts as unknown. Codex can emit zeros when usage has no update.
+The totals on resume may include prior usage. The adapter reports the values as supplied and does not compute a turn delta.
+It reports a stale provider thread only for exit 1, an empty JSONL stream, and the pinned stderr line for the requested UUID.
+The matcher scans all of stderr without saving diagnostic text. The stdout decoder rejects lines over 4 MiB.
 
 Sources
 [CLI arguments](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/exec/src/cli.rs),
 [execution and resume](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/exec/src/lib.rs),
-[event schema](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/exec/src/exec_events.rs),
-[event output](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/exec/src/event_processor_with_jsonl_output.rs).
+[event output](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/exec/src/event_processor_with_jsonl_output.rs),
+[request errors](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/app-server-client/src/lib.rs).
 
-## Session mapping
+## Directory and sandbox requirements
 
-Supply an absolute executable path, a dedicated Codex home, and a private mapping directory.
-Keep the Codex home and the mapping directory outside the worktree, in folders that the worker controls.
-Use the same mapping directory and Codex home after a worker restart.
+Use one shared, private mapping directory for all worker JVMs that can run against the same worktrees.
+Use a durable parent directory and a dedicated Codex home. The state directories must have mode `0700`.
+The worker must own them. Their ancestors must be worker or root owned and permit writes only by their owner.
+The file system root is part of the trusted host. Network filesystems and bind mounts that hide ancestors are outside this contract.
+Use a local POSIX file system with stable directory identities, exclusive file locks, hard links, and directory synchronization.
+Linux tests exercise this contract. Check the actual file system on macOS before use.
 
-Each fresh session needs a new logical UUID. Give each independent review a different logical UUID.
-When `thread.started` supplies its UUID, the adapter writes a file for the logical UUID.
-The file binds the provider UUID to the canonical worktree path, the directory file key, and the canonical Codex home path.
-The directory has mode `0700`. The file has mode `0600`.
-A hard link publishes the complete file atomically and fails when the name exists.
-Use a local POSIX file system that supports hard links and directory file keys.
+The adapter compares file identities along both ancestor paths. It resolves symlinks before these checks.
+It rejects overlap with a worktree or with the other state directory. It rejects common temporary roots and the caller's temp roots.
+It rechecks the selected identities and permissions before launch. Administrators must keep the store and its parents in place.
+Mode `0700` restricts other users. The read-only Codex tool sandbox restricts tool writes from the worker's own account.
+The legacy workspace-write policy can allow writes to `/tmp` and `TMPDIR` unless those roots are excluded.
+Sprint 1 uses read-only for both command forms and has no write-enabled mode.
 
-Resume checks the mapping before launch. A new directory at the same path makes the mapping stale.
-A change to the workspace path causes a workspace mismatch. A change to the Codex home path makes the mapping stale.
-If Codex reports the pinned missing-thread diagnostic for the requested UUID, the adapter reports a stale mapping.
-The adapter preserves the file on failure. The caller must choose a new logical UUID to start a new session.
-The adapter uses the CLI to access the thread and does not read Codex session files.
+Use a trusted Codex binary on a host whose system and managed policy preserve the read-only boundary.
+The `exec` JSONL protocol does not attest effective sandbox settings before a turn.
+If a host can broaden the sandbox or run privileged or externally hosted tools, use independent OS isolation before using the adapter.
+The CLI ignores user config and user and project execution rules. Do not rely on those rules for required command restrictions.
+Host policy must enforce any additional required restrictions. Tool isolation and write policy require supervised Mac verification.
+The runner passes only selected environment variables. It discards raw diagnostics and does not log prompts, auth files, or tokens.
 
-## Run results and security
+## Ownership, mapping, and recovery
 
-Success requires a matching thread UUID, a `turn.completed` event, and exit code zero.
-The report distinguishes failed turns, abnormal exits, incomplete streams, malformed output, and mapping errors.
-Cancellation and timeout stop the process group with TERM and then KILL if necessary.
-The cleanup grace period can extend the time before the call returns. A descendant that leaves the group can outlive the call.
+Before mapping lookup, the worker takes exclusive file locks for the logical UUID and the workspace identity and path.
+A competing worker exits before it can start Codex. A workspace alias cannot bypass the identity lock.
+Before launch, the worker writes and synchronizes the active records. The lock files stay in place between runs.
+An active record left after lock release quarantines the session and workspace.
+This applies after a worker crash, even when the OS automatically releases its locks.
 
-The adapter passes the prompt on standard input and starts the executable directly with an argument list.
-The Codex process gets `PATH`, selected locale variables, and the dedicated home paths.
-The adapter drains both output streams and discards their diagnostic text.
-It checks the first 16 KiB of standard error for the missing-thread diagnostic.
-It treats any JSONL line over 4 MiB as malformed and continues to drain the stream.
-It does not log prompts, raw events, or credentials. Codex manages the credentials and its own session storage in the dedicated home.
-Use a trusted executable and PATH. The Codex sandbox controls tool execution. It does not isolate the Codex process from its OS account.
-Check the effective policy on the target host if it has managed Codex settings.
+Only the thread that owns execution can publish a mapping. The stdout reader only supplies the provider UUID.
+If cancellation or timeout is visible at the final publication check, the worker skips publication.
+Once publication passes that check, it can finish under ownership even if cancellation arrives.
+The worker returns with the caller's interrupt status intact. A late process from an abandoned launch cannot publish a mapping.
 
-The adapter reports usage counts, with no estimate of cost, rate limits, or credential source.
-It does not retain the assistant message or tool output. It stops duplicate runs of a logical UUID within one runner instance.
-Use one runner per worker. The atomic store protects mapping files when more than one worker opens it.
+The worker forces the mapping file before it creates a hard link to the final name.
+It synchronizes the directory after the link and before it confirms durability.
+A link with a failed or uncertain sync can be visible. The active record quarantines the session and workspace.
+A failed temp file deletion leaves a private file that cannot serve as a mapping.
+A successful sync is the file system's acknowledgement. The fault-injection tests do not establish power-loss guarantees.
 
-## Mac validation and Sprint 2
+Version 2 binds the worktree and Codex home to their directory identities. A replaced home causes a stale mapping.
+Version 1 lacks a home identity. The adapter rejects it and makes no automatic migration or fresh session.
+Keep the existing mapping on failure. Give new logical UUIDs to new sessions and separate reviews.
+The adapter accesses provider sessions through the CLI and does not inspect Codex session files.
 
-Run `codex --version`, `codex exec --help`, and `codex exec resume --help` on the target Mac.
-Run the offline tests on that Mac to check the macOS process group launcher and the mapping file system.
-Under supervision, use a disposable Git worktree and a dedicated, approved Codex login.
-Check a fresh turn and an explicit resume after a worker restart. Confirm the thread UUID and usage.
-Check the sandbox, the approval policy, and the working directory on both calls.
-Check a missing provider thread and confirm that the adapter does not start a fresh session.
-Cancel a turn that starts a child process. Confirm that the child stops. Repeat with a short timeout.
+For recovery, stop all worker JVMs that share the store. Inspect the private `*.active` records to find the affected run.
+Confirm that the original CLI and its tools cannot still run. A lock check or a missing PID does not establish that.
+If needed, restart the isolated host before resuming work. Resolve uncertain mappings before an administrator removes active records.
+Remove all active records for the affected run together. Keep the lock files and the durable mapping files.
 
-In Sprint 2, add a provider choice at the worker entry point. Adapt the phase and report contracts for Codex.
-Add assistant message handling for the review and risk checks. Keep billing and quota logic specific to each provider.
-Define Codex tool permissions directly and keep each review in a new session.
+## Process cleanup
+
+Codex handles SIGINT by asking its app server to interrupt the turn. The adapter gives it a bounded grace period.
+It then uses TERM and KILL for the original group and for observed descendants in other groups.
+It checks the CLI, group, observed descendants, and pipes after escalation. Each signal helper has a bounded wait.
+An ordinary completed turn also requires clean process and pipe checks.
+On timeout or cancellation after launch, the report has `quarantined=true`, even when observed processes stop.
+An unconfirmed launch, unexplained exit, or failed signal check can also quarantine the workspace.
+
+Process traversal can miss a child that forks or detaches between observations. Linux parent-death signals apply to specific spawn paths.
+macOS has no equivalent parent-death guarantee. Neither implementation certifies the absence of arbitrary detached descendants.
+Use stronger OS containment if that guarantee is necessary. The worker keeps its quarantine record when cleanup is uncertain.
+
+Sources
+[CLI interrupt handler](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/exec/src/lib.rs),
+[tool process groups](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core/src/exec.rs).
+
+## Supervised Mac smoke test
+
+Use a disposable Git worktree under a private directory outside temporary roots. Use an approved, isolated Codex login.
+Check that the host's policy preserves the read-only tool sandbox. Run the offline suite first.
+The following procedure uses Java 21 and the built jar.
+
+```sh
+codex --version
+codex exec --help
+codex exec resume --help
+./mvnw -B verify
+
+umask 077
+root="$(mktemp -d "$HOME/.rossum-codex-smoke.XXXXXXXX")"
+mkdir "$root/home" "$root/mappings" "$root/normal" "$root/cancel" "$root/timeout"
+for workspace in normal cancel timeout; do
+    git init -q "$root/$workspace"
+done
+executable="$(command -v codex)"
+HOME="$root/home" CODEX_HOME="$root/home" "$executable" login
+
+run_smoke() {
+    java --class-path target/rossumworks-0.6.0-SNAPSHOT.jar docs/CodexRunnerSmoke.java \
+        "$1" "$executable" "$root/home" "$root/mappings" "$root/$2" "$3" "$4"
+}
+
+logical_id="$(uuidgen)"
+printf '%s\n' 'Reply with the word ready.' | run_smoke start normal "$logical_id" 120
+printf '%s\n' 'Confirm the previous reply.' | run_smoke resume normal "$logical_id" 120
+
+printf '%s\n' 'Run sleep 45 in the shell.' | run_smoke cancel cancel "$(uuidgen)" 15
+printf '%s\n' 'Run sleep 45 in the shell.' | run_smoke timeout timeout "$(uuidgen)" 15
+printf '%s\n' 'Reply ready.' | run_smoke start cancel "$(uuidgen)" 120
+printf '%s\n' 'Reply ready.' | run_smoke start timeout "$(uuidgen)" 120
+```
+
+Confirm both normal runs report success and the same provider UUID. Inspect the available usage on both runs.
+Confirm the effective working directory, approval policy, and denied writes to disposable sentinels inside and outside the worktree.
+Verify that the interrupted workspaces report quarantine and reject both later launches.
+While supervising interruption, confirm that the shell command starts and record its PID. Check that it exits.
+Test stale resume with a disposable provider UUID that has no saved thread and a disposable copy of the mapping.
+Confirm that no new thread starts. Independent Linux and macOS re-reviews remain required.

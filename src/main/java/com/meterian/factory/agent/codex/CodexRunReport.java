@@ -6,7 +6,8 @@ import java.util.OptionalLong;
 import java.util.UUID;
 
 /** Records the facts of one Codex CLI run. */
-public record CodexRunReport(Status status, Optional<UUID> threadId, Optional<Usage> usage, OptionalInt exitCode) {
+public record CodexRunReport(Status status, Optional<UUID> threadId, Optional<Usage> usage, OptionalInt exitCode,
+                             boolean quarantined) {
 
     public enum Status {
         SUCCESS,
@@ -23,6 +24,10 @@ public record CodexRunReport(Status status, Optional<UUID> threadId, Optional<Us
         WORKSPACE_MISMATCH,
         STALE_MAPPING,
         MAPPING_CONFLICT,
+        UNSAFE_CLEANUP,
+        UNSAFE_DIRECTORY,
+        PERSISTENCE_UNCERTAIN,
+        WORKSPACE_QUARANTINED,
         SESSION_BUSY
     }
 
@@ -32,6 +37,7 @@ public record CodexRunReport(Status status, Optional<UUID> threadId, Optional<Us
     }
 
     static CodexRunReport withoutProcess(Status status) {
-        return new CodexRunReport(status, Optional.empty(), Optional.empty(), OptionalInt.empty());
+        return new CodexRunReport(status, Optional.empty(), Optional.empty(), OptionalInt.empty(), status == Status.WORKSPACE_QUARANTINED
+                || status == Status.PERSISTENCE_UNCERTAIN);
     }
 }

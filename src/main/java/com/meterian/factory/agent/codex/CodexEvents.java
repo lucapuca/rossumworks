@@ -13,7 +13,6 @@ import java.io.InputStream;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.UUID;
-import java.util.function.Function;
 
 final class CodexEvents {
 
@@ -24,16 +23,14 @@ final class CodexEvents {
             .build();
 
     private final Optional<UUID> expectedThreadId;
-    private final Function<UUID, Optional<Status>> rememberThread;
     private volatile Optional<UUID> threadId = Optional.empty();
     private volatile Optional<Usage> usage = Optional.empty();
     private Status terminal;
-    private Status mappingFailure;
     private boolean malformed;
+    private boolean output;
 
-    CodexEvents(Optional<UUID> expectedThreadId, Function<UUID, Optional<Status>> rememberThread) {
+    CodexEvents(Optional<UUID> expectedThreadId) {
         this.expectedThreadId = expectedThreadId;
-        this.rememberThread = rememberThread;
     }
 
     void read(InputStream stream) throws IOException {
@@ -65,13 +62,18 @@ final class CodexEvents {
     }
 
     Optional<Status> failure() {
-        if (mappingFailure != null) {
-            return Optional.of(mappingFailure);
-        }
         if (malformed) {
             return Optional.of(Status.MALFORMED_OUTPUT);
         }
         return Optional.ofNullable(terminal).filter(Status.TURN_FAILED::equals);
+    }
+
+    boolean hasOutput() {
+        return output;
+    }
+
+    boolean hasTerminal() {
+        return terminal != null && !malformed && threadId.isPresent();
     }
 
     boolean completed() {
@@ -79,6 +81,7 @@ final class CodexEvents {
     }
 
     private void acceptLine(ByteArrayOutputStream line, boolean oversized) {
+        output |= oversized || line.size() > 0;
         if (oversized) {
             malformed = true;
         } else if (line.size() > 0) {
@@ -116,8 +119,6 @@ final class CodexEvents {
             malformed = true;
             return;
         }
-        UUID providerId = reported.orElseThrow();
-        mappingFailure = rememberThread.apply(providerId).orElse(null);
         threadId = reported;
     }
 

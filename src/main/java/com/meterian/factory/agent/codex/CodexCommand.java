@@ -34,7 +34,7 @@ final class CodexCommand {
 
     List<String> arguments(Path workspace, Optional<UUID> threadId) {
         List<String> arguments = new ArrayList<>(List.of(settings.executable().toString(), "exec",
-                "--cd", workspace.toString(), "--sandbox", "workspace-write",
+                "--cd", workspace.toString(), "--sandbox", "read-only",
                 "--config", "approval_policy=\"never\"", "--config", "approvals_reviewer=\"user\"",
                 "--ignore-user-config", "--ignore-rules", "--json"));
         settings.model().ifPresent(model -> arguments.add("--model=" + model));
