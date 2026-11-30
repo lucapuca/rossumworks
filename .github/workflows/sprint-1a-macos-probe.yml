@@ -1,0 +1,19 @@
+name: Sprint 1A macOS ACL probe
+
+on:
+  push:
+    branches: [codex/sprint-1a-macos-probe]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: macos-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sh .github/sprint-1a/check-acl-probe.sh
