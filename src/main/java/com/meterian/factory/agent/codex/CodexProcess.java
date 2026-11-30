@@ -19,7 +19,6 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.function.Function;
 
 final class CodexProcess {
 
@@ -27,6 +26,7 @@ final class CodexProcess {
     private static final Duration PIPE_GRACE = Duration.ofMillis(300);
     private static final Duration INTERRUPT_GRACE = Duration.ofMillis(600);
     private static final Duration TERMINATE_GRACE = Duration.ofMillis(400);
+    private static final Duration REAP_GRACE = Duration.ofMillis(300);
     private static final Duration KILL_GRACE = Duration.ofMillis(750);
     private static final Duration SIGNAL_LIMIT = Duration.ofMillis(250);
 
@@ -40,8 +40,7 @@ final class CodexProcess {
         this.signalProgram = signalProgram;
     }
 
-    CodexRunReport run(String prompt, Optional<UUID> expected, long deadline, CompletableFuture<Void> cancellation,
-                       Function<UUID, Optional<Status>> publish) {
+    CodexRunReport run(String prompt, Optional<UUID> expected, CodexRunControl control, CodexPublication publication) {
         CodexEvents events = new CodexEvents(expected);
         CompletableFuture<Void> stdout = task(() -> {
             events.read(process.getInputStream());
@@ -55,33 +54,31 @@ final class CodexProcess {
             return null;
         });
         CompletableFuture<Void> pipes = CompletableFuture.allOf(stdout, stale, stdin);
-        boolean published = expected.isPresent();
+        boolean publicationStarted = expected.isPresent();
         Status stop = null;
         long drainDeadline = 0;
         try {
             do {
                 trackDescendants();
                 interrupted |= Thread.interrupted();
-                if (interrupted || cancellation.isDone()) {
-                    stop = Status.CANCELLED;
+                if (interrupted) {
+                    control.cancel();
+                }
+                stop = control.stopRequested();
+                if (stop == null) {
+                    stop = publication.failureIfDone();
+                }
+                if (stop != null) {
                     break;
                 }
-                if (deadline - System.nanoTime() <= 0) {
-                    stop = Status.TIMED_OUT;
-                    break;
-                }
-                if (!published && events.threadId().isPresent()) {
-                    Optional<Status> publicationFailure = publish.apply(events.threadId().orElseThrow());
-                    published = true;
-                    if (publicationFailure.isPresent()) {
-                        stop = publicationFailure.orElseThrow();
-                        break;
-                    }
+                if (!publicationStarted && events.threadId().isPresent()) {
+                    publication.start(events.threadId().orElseThrow());
+                    publicationStarted = true;
                     continue;
                 }
                 if (!process.isAlive()) {
                     // Check for the final event after seeing pipe completion.
-                    if (pipes.isDone() && (published || events.threadId().isEmpty())) {
+                    if (pipes.isDone() && (publicationStarted || events.threadId().isEmpty())) {
                         break;
                     }
                     if (drainDeadline == 0) {
@@ -94,8 +91,8 @@ final class CodexProcess {
                 pause();
             } while (true);
 
-            if (stop == null && (interrupted || cancellation.isDone() || Thread.currentThread().isInterrupted())) {
-                stop = Status.CANCELLED;
+            if (stop == null) {
+                stop = control.stopRequested();
             }
             if (stop != null) {
                 stopProcesses(true, pipes);
@@ -166,6 +163,12 @@ final class CodexProcess {
             return;
         }
         trackDescendants();
+        if (!descendants.isEmpty()) {
+            descendants.forEach(ProcessHandle::destroyForcibly);
+            if (waitForStop(pipes, REAP_GRACE)) {
+                return;
+            }
+        }
         signal("-KILL", -process.pid());
         descendants.forEach(ProcessHandle::destroyForcibly);
         if (process.isAlive()) {

@@ -38,13 +38,13 @@ class CodexSessionStoreTest {
         try (var writers = Executors.newVirtualThreadPerTaskExecutor()) {
             var firstWriter = writers.submit(() -> {
                 start.await();
-                assertThat(firstStore.remember(firstId, first, () -> false)).isEqualTo(Publication.DURABLE);
-                return firstStore.remember(contestedId, first, () -> false) == Publication.DURABLE;
+                assertThat(firstStore.remember(firstId, first, () -> true)).isEqualTo(Publication.DURABLE);
+                return firstStore.remember(contestedId, first, () -> true) == Publication.DURABLE;
             });
             var secondWriter = writers.submit(() -> {
                 start.await();
-                assertThat(secondStore.remember(secondId, second, () -> false)).isEqualTo(Publication.DURABLE);
-                return secondStore.remember(contestedId, second, () -> false) == Publication.DURABLE;
+                assertThat(secondStore.remember(secondId, second, () -> true)).isEqualTo(Publication.DURABLE);
+                return secondStore.remember(contestedId, second, () -> true) == Publication.DURABLE;
             });
             start.countDown();
             boolean firstWon = firstWriter.get(5, TimeUnit.SECONDS);
@@ -64,7 +64,7 @@ class CodexSessionStoreTest {
         CodexSessionStore store = storeFailingAt(Stage.FORCE_CONTENTS);
         UUID logicalId = UUID.randomUUID();
 
-        assertThatThrownBy(() -> store.remember(logicalId, mapping(), () -> false)).isInstanceOf(IOException.class);
+        assertThatThrownBy(() -> store.remember(logicalId, mapping(), () -> true)).isInstanceOf(IOException.class);
         assertThat(store.find(logicalId)).isEmpty();
     }
 
@@ -73,7 +73,7 @@ class CodexSessionStoreTest {
         CodexSessionStore store = storeFailingAt(Stage.LINK);
         UUID logicalId = UUID.randomUUID();
 
-        assertThat(store.remember(logicalId, mapping(), () -> false)).isEqualTo(Publication.UNCERTAIN);
+        assertThat(store.remember(logicalId, mapping(), () -> true)).isEqualTo(Publication.UNCERTAIN);
         assertThat(store.find(logicalId)).isEmpty();
     }
 
@@ -83,9 +83,9 @@ class CodexSessionStoreTest {
         UUID logicalId = UUID.randomUUID();
         Mapping mapping = mapping();
 
-        assertThat(store.remember(logicalId, mapping, () -> false)).isEqualTo(Publication.UNCERTAIN);
+        assertThat(store.remember(logicalId, mapping, () -> true)).isEqualTo(Publication.UNCERTAIN);
         assertThat(store.find(logicalId)).contains(mapping);
-        assertThat(store.remember(logicalId, mapping, () -> false)).isEqualTo(Publication.EXISTS);
+        assertThat(store.remember(logicalId, mapping, () -> true)).isEqualTo(Publication.EXISTS);
     }
 
     @Test
@@ -94,7 +94,7 @@ class CodexSessionStoreTest {
         UUID logicalId = UUID.randomUUID();
         Mapping mapping = mapping();
 
-        assertThat(store.remember(logicalId, mapping, () -> false)).isEqualTo(Publication.DURABLE);
+        assertThat(store.remember(logicalId, mapping, () -> true)).isEqualTo(Publication.DURABLE);
         assertThat(store.find(logicalId)).contains(mapping);
         try (var files = Files.list(store.directory().path())) {
             assertThat(files.map(path -> path.getFileName().toString()).anyMatch(name -> name.endsWith(".tmp")))

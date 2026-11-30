@@ -3,9 +3,11 @@ package com.meterian.factory.agent.codex;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.meterian.factory.agent.codex.CodexRunReport.MappingPublication;
 import com.meterian.factory.agent.codex.CodexRunReport.Status;
 import com.meterian.factory.agent.codex.CodexRunner.ReasoningEffort;
 import com.meterian.factory.agent.codex.CodexRunner.Settings;
+import com.meterian.factory.agent.codex.CodexSessionStore.Stage;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
@@ -21,12 +23,14 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class CodexRunnerTest {
@@ -373,6 +377,20 @@ class CodexRunnerTest {
     }
 
     @Test
+    void independentJvmsRejectSessionAndWorkspaceConflictsBeforeLaunch() throws Exception {
+        UUID logicalId = UUID.randomUUID();
+        fixture("events.jsonl", SUCCESS);
+        fixture("block", "");
+        Process first = worker("start", logicalId, workspace, mappings);
+        try {
+            await(() -> Files.isRegularFile(workspace.resolve("child.pid")));
+            assertOtherWorkersDoNotLaunch(logicalId, Status.SESSION_BUSY);
+        } finally {
+            stopTestWorker(first, workspace);
+        }
+    }
+
+    @Test
     void anAbruptWorkerDeathLeavesOtherSessionsInTheWorkspaceQuarantined() throws Exception {
         UUID id = UUID.randomUUID();
         fixture("events.jsonl", threadEvent(THREAD));
@@ -406,14 +424,7 @@ class CodexRunnerTest {
         runner = new CodexRunner(settings, mappings, System.getenv(), stage -> {
             if (stage == CodexSessionStore.Stage.BEFORE_LINK) {
                 readyToLink.countDown();
-                try {
-                    if (!letPublisherContinue.await(5, TimeUnit.SECONDS)) {
-                        throw new IOException("Test did not release the publisher.");
-                    }
-                } catch (InterruptedException exception) {
-                    Thread.currentThread().interrupt();
-                    throw new IOException(exception);
-                }
+                awaitRelease(letPublisherContinue);
             }
         }, Path.of("/bin/kill"));
         UUID id = UUID.randomUUID();
@@ -427,9 +438,46 @@ class CodexRunnerTest {
             letPublisherContinue.countDown();
         }
 
-        assertThat(run.get(10, TimeUnit.SECONDS).status()).isEqualTo(Status.CANCELLED);
+        CodexRunReport report = run.get(10, TimeUnit.SECONDS);
+        assertThat(report.status()).isEqualTo(Status.CANCELLED);
+        assertThat(report.mappingPublication()).isEqualTo(MappingPublication.NONE);
         assertThat(mappings.resolve(id + ".json")).doesNotExist();
         assertThat(start(id).status()).isEqualTo(Status.WORKSPACE_QUARANTINED);
+    }
+
+    @Test
+    void cancellationAfterCommitmentStopsTheCliAndPreservesPublicationAndOwnership() throws Exception {
+        CountDownLatch committed = new CountDownLatch(1);
+        CountDownLatch allowLink = new CountDownLatch(1);
+        runner = new CodexRunner(settings, mappings, System.getenv(), stage -> {
+            if (stage == Stage.LINK) {
+                committed.countDown();
+                awaitRelease(allowLink);
+            }
+        }, Path.of("/bin/kill"));
+        UUID logicalId = UUID.randomUUID();
+        fixture("events.jsonl", threadEvent(THREAD));
+        fixture("block", "");
+        CompletableFuture<CodexRunReport> run = CompletableFuture.supplyAsync(
+                () -> runner.start(logicalId, workspace, "prompt", Duration.ofSeconds(30)));
+        try {
+            assertThat(committed.await(5, TimeUnit.SECONDS)).isTrue();
+            await(() -> Files.isRegularFile(workspace.resolve("child.pid")));
+            assertThat(runner.cancel(logicalId)).isTrue();
+            assertThat(runner.cancel(logicalId)).isFalse();
+            await(() -> Files.isRegularFile(workspace.resolve("child-stopped")));
+            assertThat(run).isNotDone();
+            assertThat(mappings.resolve(logicalId + ".json")).doesNotExist();
+            assertOtherWorkersDoNotLaunch(logicalId, Status.SESSION_BUSY);
+        } finally {
+            allowLink.countDown();
+        }
+        CodexRunReport report = run.get(10, TimeUnit.SECONDS);
+        assertThat(report.status()).isEqualTo(Status.CANCELLED);
+        assertThat(report.mappingPublication()).isEqualTo(MappingPublication.PUBLISHED);
+        assertThat(report.quarantined()).isTrue();
+        assertThat(Files.readString(mappings.resolve(logicalId + ".json"))).contains(THREAD.toString());
+        assertOtherWorkersDoNotLaunch(logicalId, Status.WORKSPACE_QUARANTINED);
     }
 
     @Test
@@ -470,6 +518,23 @@ class CodexRunnerTest {
     }
 
     @Test
+    void aShortLivedJvmDiscardsALateProcessBeforeExiting() throws Exception {
+        UUID logicalId = UUID.randomUUID();
+        fixture("late-launch-block", "");
+        Process first = worker("late-launch", logicalId, workspace, mappings);
+        try {
+            assertThat(workerStatus(first)).isEqualTo("CANCELLED");
+            assertThat(Files.readString(workspace.resolve("late-stopped"))).isEqualTo("stopped");
+            long pid = Long.parseLong(Files.readString(workspace.resolve("cli.pid")).strip());
+            assertThat(ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false)).isFalse();
+            assertThat(mappings.resolve(logicalId + ".json")).doesNotExist();
+            assertOtherWorkersDoNotLaunch(logicalId, Status.WORKSPACE_QUARANTINED);
+        } finally {
+            stopTestWorker(first, workspace);
+        }
+    }
+
+    @Test
     void callerInterruptionSurvivesShutdown() throws Exception {
         UUID id = UUID.randomUUID();
         fixture("events.jsonl", threadEvent(THREAD));
@@ -492,6 +557,49 @@ class CodexRunnerTest {
         assertThat(report.quarantined()).isTrue();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void callerInterruptionDuringMappingIOStopsTheCliBeforePersistenceReturns(boolean fail) throws Exception {
+        CountDownLatch preparing = new CountDownLatch(1);
+        CountDownLatch allowForce = new CountDownLatch(1);
+        runner = new CodexRunner(settings, mappings, System.getenv(), stage -> {
+            if (stage == Stage.FORCE_CONTENTS) {
+                preparing.countDown();
+                awaitRelease(allowForce);
+                if (fail) {
+                    throw new IOException("Injected failure during mapping preparation.");
+                }
+            }
+        }, Path.of("/bin/kill"));
+        UUID logicalId = UUID.randomUUID();
+        fixture("events.jsonl", threadEvent(THREAD));
+        fixture("block", "");
+        CompletableFuture<CodexRunReport> result = new CompletableFuture<>();
+        Thread caller = Thread.ofVirtual().start(() -> {
+            CodexRunReport report = runner.start(logicalId, workspace, "prompt", Duration.ofSeconds(30));
+            if (Thread.currentThread().isInterrupted()) {
+                result.complete(report);
+            } else {
+                result.completeExceptionally(new AssertionError("The caller lost its interrupt status."));
+            }
+        });
+        try {
+            assertThat(preparing.await(5, TimeUnit.SECONDS)).isTrue();
+            await(() -> Files.isRegularFile(workspace.resolve("child.pid")));
+            caller.interrupt();
+            await(() -> Files.isRegularFile(workspace.resolve("child-stopped")));
+            assertThat(result).isNotDone();
+            assertThat(mappings.resolve(logicalId + ".json")).doesNotExist();
+        } finally {
+            allowForce.countDown();
+        }
+        CodexRunReport report = result.get(10, TimeUnit.SECONDS);
+        assertThat(report.status()).isEqualTo(fail ? Status.PERSISTENCE_UNCERTAIN : Status.CANCELLED);
+        assertThat(report.mappingPublication()).isEqualTo(MappingPublication.NONE);
+        assertThat(report.quarantined()).isTrue();
+        assertOtherWorkersDoNotLaunch(logicalId, Status.WORKSPACE_QUARANTINED);
+    }
+
     @Test
     void refusesRetriesAfterPublicationWithUncertainDurability() throws Exception {
         runner = new CodexRunner(settings, mappings, System.getenv(), stage -> {
@@ -505,9 +613,69 @@ class CodexRunnerTest {
         CodexRunReport report = start(id);
 
         assertThat(report.status()).isEqualTo(Status.PERSISTENCE_UNCERTAIN);
+        assertThat(report.mappingPublication()).isEqualTo(MappingPublication.UNCERTAIN);
         assertThat(report.quarantined()).isTrue();
         assertThat(mappings.resolve(id + ".json")).isRegularFile();
         assertThat(newRunner().resume(id, workspace, "continue", LIMIT).status()).isEqualTo(Status.WORKSPACE_QUARANTINED);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Stage.class, names = {"PREPARE_RECOVERY_INDEX", "SYNC_RECOVERY_INDEXES"})
+    void failedIndexPreparationNeverArmsTheRecoveryRecordOrLaunchesTheCli(Stage failure) throws Exception {
+        var indexes = new AtomicInteger();
+        runner = new CodexRunner(settings, mappings, System.getenv(), stage -> {
+            if (stage == failure && (stage != Stage.PREPARE_RECOVERY_INDEX || indexes.incrementAndGet() == 2)) {
+                throw new IOException("Injected index preparation failure.");
+            }
+        }, Path.of("/bin/kill"));
+        UUID logicalId = UUID.randomUUID();
+        fixture("events.jsonl", SUCCESS);
+
+        CodexRunReport report = start(logicalId);
+
+        assertThat(report.status()).isEqualTo(Status.IO_FAILED);
+        assertThat(report.quarantined()).isFalse();
+        assertThat(workspace.resolve("cli.pid")).doesNotExist();
+        assertThat(workerStatus(worker("start", logicalId, workspace, mappings))).isEqualTo("SUCCESS");
+        assertThat(workerStatus(worker("resume", logicalId, workspace, mappings))).isEqualTo("SUCCESS");
+        assertThat(workerStatus(worker("start", UUID.randomUUID(), workspace, mappings))).isEqualTo("SUCCESS");
+    }
+
+    @Test
+    void aPartialLegacyRecoverySetRequiresOfflineRecoveryBeforeUpgrade() throws Exception {
+        Files.writeString(mappings.resolve("session-" + UUID.randomUUID() + ".active"), "legacy");
+
+        assertThatThrownBy(this::newRunner).isInstanceOf(IOException.class).hasMessageContaining("legacy");
+        assertThat(workspace.resolve("cli.pid")).doesNotExist();
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Stage.class, names = {"SYNC_RECOVERY_RECORD", "CLEAR_RECOVERY_RECORD"})
+    void aRecoveryFailureKeepsBothOwnershipKeysFencedUntilTheRecordIsRemoved(Stage stage) throws Exception {
+        runner = failingPersistence(stage);
+        UUID logicalId = UUID.randomUUID();
+        fixture("events.jsonl", SUCCESS);
+
+        CodexRunReport report = start(logicalId);
+
+        boolean reachedCli = stage == Stage.CLEAR_RECOVERY_RECORD;
+        assertThat(report.status()).isEqualTo(Status.PERSISTENCE_UNCERTAIN);
+        assertThat(report.quarantined()).isTrue();
+        assertThat(report.mappingPublication())
+                .isEqualTo(reachedCli ? MappingPublication.PUBLISHED : MappingPublication.NONE);
+        assertThat(Files.exists(workspace.resolve("cli.pid"))).isEqualTo(reachedCli);
+        assertOtherWorkersDoNotLaunch(logicalId, Status.WORKSPACE_QUARANTINED);
+        List<Path> records;
+        try (var files = Files.list(mappings)) {
+            records = files.filter(path -> path.getFileName().toString().endsWith(".recovery")).toList();
+        }
+        assertThat(records).hasSize(1);
+        assertThat(mappings.resolve("session-" + logicalId + ".active")).isSymbolicLink();
+        Files.delete(records.getFirst());
+
+        assertThat(workerStatus(worker(reachedCli ? "resume" : "start", logicalId, workspace, mappings)))
+                .isEqualTo("SUCCESS");
+        assertThat(workerStatus(worker("start", UUID.randomUUID(), workspace, mappings))).isEqualTo("SUCCESS");
     }
 
     @Test
@@ -636,6 +804,41 @@ class CodexRunnerTest {
                 System.getProperty("java.class.path")), CodexTestWorker.class.getName(), mode,
                 settings.executable().toString(), home.toString(), store.toString(), id.toString(), directory.toString())
                 .redirectError(ProcessBuilder.Redirect.INHERIT).start();
+    }
+
+    private void assertOtherWorkersDoNotLaunch(UUID logicalId, Status status) throws Exception {
+        Path separateWorkspace = Files.createTempDirectory(temporary, "separate-worktree-");
+        Path alias = Files.createSymbolicLink(separateWorkspace.resolve("workspace-alias"), workspace);
+        Path cliPid = workspace.resolve("cli.pid");
+        String original = Files.exists(cliPid) ? Files.readString(cliPid) : null;
+
+        assertThat(workerStatus(worker("start", logicalId, separateWorkspace, mappings))).isEqualTo(status.name());
+        assertThat(separateWorkspace.resolve("cli.pid")).doesNotExist();
+        assertThat(workerStatus(worker("start", UUID.randomUUID(), alias, mappings))).isEqualTo(status.name());
+        if (original == null) {
+            assertThat(cliPid).doesNotExist();
+        } else {
+            assertThat(Files.readString(cliPid)).isEqualTo(original);
+        }
+    }
+
+    private CodexRunner failingPersistence(Stage failure) throws IOException {
+        return new CodexRunner(settings, mappings, System.getenv(), stage -> {
+            if (stage == failure) {
+                throw new IOException("Injected persistence failure.");
+            }
+        }, Path.of("/bin/kill"));
+    }
+
+    private static void awaitRelease(CountDownLatch release) throws IOException {
+        try {
+            if (!release.await(20, TimeUnit.SECONDS)) {
+                throw new IOException("The test did not release the publisher.");
+            }
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new IOException(exception);
+        }
     }
 
     private static String workerStatus(Process worker) throws Exception {

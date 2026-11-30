@@ -7,6 +7,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 class CodexRunnerSmoke {
     public static void main(String[] arguments) throws Exception {
@@ -21,18 +22,23 @@ class CodexRunnerSmoke {
         UUID logicalId = UUID.fromString(arguments[5]);
         long seconds = Long.parseLong(arguments[6]);
         String prompt = new String(System.in.readAllBytes(), StandardCharsets.UTF_8);
+        var cancellation = new AtomicReference<Boolean>();
+        CodexRunReport report;
         try (var timer = Executors.newSingleThreadScheduledExecutor()) {
             if (mode.equals("cancel")) {
-                timer.schedule(() -> runner.cancel(logicalId), seconds, TimeUnit.SECONDS);
+                timer.schedule(() -> cancellation.set(runner.cancel(logicalId)), seconds, TimeUnit.SECONDS);
             }
             Duration timeout = Duration.ofSeconds(mode.equals("timeout") ? seconds : 120);
-            CodexRunReport report = switch (mode) {
+            report = switch (mode) {
                 case "start", "cancel", "timeout" -> runner.start(logicalId, worktree, prompt, timeout);
                 case "resume" -> runner.resume(logicalId, worktree, prompt, timeout);
                 default -> throw new IllegalArgumentException("Unknown smoke test mode.");
             };
             timer.shutdownNow();
-            System.out.println(report);
         }
+        if (mode.equals("cancel")) {
+            System.out.println("Cancellation accepted " + Boolean.TRUE.equals(cancellation.get()));
+        }
+        System.out.println(report);
     }
 }

@@ -5,6 +5,12 @@ printf '%s\n' "$$" > cli.pid
 pwd -P > working-directory
 env | sort > environment
 
+if [ -f late-launch-block ]; then
+    trap 'printf stopped > late-stopped; exit 0' TERM INT
+    printf 'ready\n'
+    while :; do sleep 1; done
+fi
+
 if [ -f large-stderr ]; then
     dd if=/dev/zero bs=65536 count=96 1>&2 2>/dev/null
     printf '\n' >&2
@@ -36,12 +42,12 @@ if [ -f block ] || [ -f orphan ] || [ -f detached ]; then
         while :; do sleep 1; done'
     if [ -f detached ]; then
         perl -MPOSIX -e 'defined(POSIX::setsid()) or die; exec("/bin/sh", "-c", $ARGV[0]) or die' \
-            'trap "" TERM INT; printf "%s\n" "$$" > child.pid; while :; do sleep 1; done' &
+            'trap "" TERM INT; printf "%s\n" "$$" > child.pid; exec sleep 300' &
     else
         sh -c "$child_script" &
     fi
     child=$!
-    trap 'printf interrupted > cli-interrupted' INT
+    trap 'printf interrupted > cli-interrupted; wait "$child"; exit 0' INT
     trap 'wait "$child"; exit 0' TERM
     while [ ! -s child.pid ]; do sleep 0.01; done
     if [ -f orphan ]; then

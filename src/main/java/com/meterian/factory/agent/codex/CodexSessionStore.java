@@ -79,7 +79,7 @@ final class CodexSessionStore {
         }
     }
 
-    Publication remember(UUID logicalId, Mapping mapping, BooleanSupplier stopped) throws IOException {
+    Publication remember(UUID logicalId, Mapping mapping, BooleanSupplier commitPublication) throws IOException {
         var document = JSON.createObjectNode()
                 .put("version", 2)
                 .put("workspace", mapping.workspace().path().toString())
@@ -100,7 +100,7 @@ final class CodexSessionStore {
                 channel.force(true);
             }
             hook.at(Stage.BEFORE_LINK);
-            publication = stopped.getAsBoolean() ? Publication.SKIPPED : publish(logicalId, temporary);
+            publication = commitPublication.getAsBoolean() ? publish(logicalId, temporary) : Publication.SKIPPED;
         } finally {
             try {
                 hook.at(Stage.CLEANUP);
@@ -136,9 +136,12 @@ final class CodexSessionStore {
         }
     }
 
-    enum Publication { SKIPPED, EXISTS, DURABLE, UNCERTAIN }
+    enum Publication { SKIPPED, EXISTS, DURABLE, UNCERTAIN, PREPARATION_FAILED }
 
-    enum Stage { FORCE_CONTENTS, BEFORE_LINK, LINK, SYNC_DIRECTORY, CLEANUP }
+    enum Stage {
+        FORCE_CONTENTS, BEFORE_LINK, LINK, SYNC_DIRECTORY, CLEANUP,
+        PREPARE_RECOVERY_INDEX, SYNC_RECOVERY_INDEXES, SYNC_RECOVERY_RECORD, CLEAR_RECOVERY_RECORD
+    }
 
     @FunctionalInterface
     interface PersistenceHook {

@@ -7,7 +7,15 @@ import java.util.UUID;
 
 /** Records the facts of one Codex CLI run. */
 public record CodexRunReport(Status status, Optional<UUID> threadId, Optional<Usage> usage, OptionalInt exitCode,
-                             boolean quarantined) {
+                             boolean quarantined, MappingPublication mappingPublication) {
+
+    public CodexRunReport(Status status, Optional<UUID> threadId, Optional<Usage> usage, OptionalInt exitCode,
+                          boolean quarantined) {
+        this(status, threadId, usage, exitCode, quarantined, MappingPublication.NONE);
+    }
+
+    /** Describes mapping publication by this call. A resume does not publish a new mapping. */
+    public enum MappingPublication { NONE, PUBLISHED, UNCERTAIN }
 
     public enum Status {
         SUCCESS,

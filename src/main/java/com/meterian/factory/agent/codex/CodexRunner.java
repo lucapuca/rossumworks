@@ -4,6 +4,7 @@ import com.meterian.factory.agent.codex.CodexRunReport.Status;
 import com.meterian.factory.agent.codex.CodexSessionStore.InvalidMappingException;
 import com.meterian.factory.agent.codex.CodexSessionStore.Mapping;
 import com.meterian.factory.agent.codex.CodexSessionStore.PersistenceHook;
+import com.meterian.factory.agent.codex.CodexSessionStore.Publication;
 import com.meterian.factory.process.ProcessGroupLauncher;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -14,7 +15,10 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -29,9 +33,10 @@ public final class CodexRunner {
     private final Path configuredHome;
     private final Path signalProgram;
     private final ProcessStarter starter;
+    private final PersistenceHook hook;
     private final Map<String, String> temporaryEnvironment;
     private final ProcessGroupLauncher launcher = ProcessGroupLauncher.createForThisSystem();
-    private final Map<UUID, CompletableFuture<Void>> cancellations = new ConcurrentHashMap<>();
+    private final Map<UUID, CodexRunControl> runs = new ConcurrentHashMap<>();
 
     public CodexRunner(Settings settings, Path mappingDirectory) throws IOException {
         this(settings, mappingDirectory, System.getenv());
@@ -54,6 +59,7 @@ public final class CodexRunner {
         }
         this.signalProgram = signalProgram;
         this.starter = starter;
+        this.hook = hook;
         temporaryEnvironment = Map.copyOf(parentEnvironment);
         configuredHome = settings.codexHome();
         home = CodexDirectory.readPrivate(configuredHome);
@@ -67,6 +73,7 @@ public final class CodexRunner {
         if (store.directory().overlaps(home)) {
             throw new IOException("The Codex home and mapping directory overlap.");
         }
+        CodexOwnership.rejectLegacyRecords(store.directory());
         command = new CodexCommand(settings, home.path(), parentEnvironment);
     }
 
@@ -80,10 +87,10 @@ public final class CodexRunner {
         return run(logicalId, workingDirectory, prompt, timeout, true);
     }
 
-    /** Requests a stop for a run that is active in this runner. */
+    /** Requests a process stop. A request after publication commitment cannot prevent the mapping. */
     public boolean cancel(UUID logicalId) {
-        CompletableFuture<Void> cancellation = cancellations.get(logicalId);
-        return cancellation != null && cancellation.complete(null);
+        CodexRunControl control = runs.get(logicalId);
+        return control != null && control.cancel();
     }
 
     private CodexRunReport run(UUID logicalId, Path workingDirectory, String prompt, Duration timeout, boolean resume) {
@@ -92,110 +99,160 @@ public final class CodexRunner {
         if (timeoutNanos <= 0) {
             throw new IllegalArgumentException("The Codex timeout must be positive.");
         }
-        long deadline = System.nanoTime() + timeoutNanos;
-        CompletableFuture<Void> cancellation = new CompletableFuture<>();
-        if (cancellations.putIfAbsent(logicalId, cancellation) != null) {
+        CodexRunControl control = new CodexRunControl(System.nanoTime() + timeoutNanos, System::nanoTime);
+        if (runs.putIfAbsent(logicalId, control) != null) {
             return CodexRunReport.withoutProcess(Status.SESSION_BUSY);
         }
-        try (CodexOwnership ownership = new CodexOwnership(store.directory())) {
+        try {
+            if (Thread.currentThread().isInterrupted()) {
+                control.cancel();
+            }
+            var result = CompletableFuture.supplyAsync(
+                    () -> runOwned(logicalId, workingDirectory, prompt, resume, control),
+                    Thread.ofPlatform().daemon(false).name("codex-run")::start);
+            return awaitResult(result, control);
+        } finally {
+            runs.remove(logicalId, control);
+        }
+    }
+
+    private static CodexRunReport awaitResult(CompletableFuture<CodexRunReport> result, CodexRunControl control) {
+        boolean interrupted = false;
+        try {
+            while (true) {
+                try {
+                    return result.get();
+                } catch (InterruptedException exception) {
+                    interrupted = true;
+                    control.cancel();
+                }
+            }
+        } catch (ExecutionException exception) {
+            throw new CompletionException(exception.getCause());
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private CodexRunReport runOwned(UUID logicalId, Path workingDirectory, String prompt, boolean resume,
+                                    CodexRunControl control) {
+        try (CodexOwnership ownership = new CodexOwnership(store.directory(), hook)) {
             CodexDirectory workspace = CodexDirectory.read(workingDirectory);
             if (!verifyDirectories(workspace, workingDirectory)) {
-                return CodexRunReport.withoutProcess(Status.UNSAFE_DIRECTORY);
+                return withoutProcess(control, Status.UNSAFE_DIRECTORY);
             }
             Status unavailable = ownership.acquire(logicalId, workspace);
             if (unavailable != null) {
-                return CodexRunReport.withoutProcess(unavailable);
+                return withoutProcess(control, unavailable);
             }
             Optional<Mapping> saved = store.find(logicalId);
             if (saved.isPresent() != resume) {
-                return CodexRunReport.withoutProcess(resume ? Status.MISSING_MAPPING : Status.MAPPING_CONFLICT);
+                return withoutProcess(control, resume ? Status.MISSING_MAPPING : Status.MAPPING_CONFLICT);
             }
             Optional<Status> contextFailure = saved.flatMap(mapping -> mapping.verify(workspace, home));
             if (contextFailure.isPresent()) {
-                return CodexRunReport.withoutProcess(contextFailure.orElseThrow());
+                return withoutProcess(control, contextFailure.orElseThrow());
             }
             Optional<UUID> threadId = saved.map(Mapping::threadId);
-            return execute(logicalId, workspace, workingDirectory, prompt, threadId, deadline, cancellation, ownership);
+            return execute(logicalId, workspace, workingDirectory, prompt, threadId, control, ownership);
         } catch (InvalidMappingException exception) {
-            return CodexRunReport.withoutProcess(Status.INVALID_MAPPING);
+            return withoutProcess(control, Status.INVALID_MAPPING);
         } catch (IOException exception) {
-            return CodexRunReport.withoutProcess(Status.IO_FAILED);
-        } finally {
-            cancellations.remove(logicalId, cancellation);
+            return withoutProcess(control, Status.IO_FAILED);
         }
     }
 
     private CodexRunReport execute(UUID logicalId, CodexDirectory workspace, Path workingDirectory, String prompt,
-                                   Optional<UUID> threadId, long deadline, CompletableFuture<Void> cancellation,
-                                   CodexOwnership ownership) {
-        Status stop = beforeLaunch(deadline, cancellation);
-        if (stop != null) {
-            return CodexRunReport.withoutProcess(stop);
+                                   Optional<UUID> threadId, CodexRunControl control, CodexOwnership ownership) {
+        if (control.stopRequested() != null || !command.hasExecutable()) {
+            return withoutProcess(control, Status.LAUNCH_FAILED);
         }
         try {
             ownership.arm(logicalId, workspace);
         } catch (IOException exception) {
-            return CodexRunReport.withoutProcess(Status.PERSISTENCE_UNCERTAIN);
+            return withoutProcess(control, ownership.armed() ? Status.PERSISTENCE_UNCERTAIN : Status.IO_FAILED);
         }
         if (!verifyDirectories(workspace, workingDirectory)) {
-            return CodexRunReport.withoutProcess(Status.WORKSPACE_QUARANTINED);
+            return withoutProcess(control, Status.WORKSPACE_QUARANTINED);
         }
-        stop = beforeLaunch(deadline, cancellation);
-        if (stop != null) {
-            return release(ownership, CodexRunReport.withoutProcess(stop));
+        if (control.stopRequested() != null || !command.hasExecutable()) {
+            return release(ownership, withoutProcess(control, Status.LAUNCH_FAILED));
         }
 
         ProcessBuilder builder = launcher.prepare(command.arguments(workspace.path(), threadId), command.environment())
                 .directory(workspace.path().toFile());
-        CompletableFuture<Process> launch = CodexProcess.task(() -> {
-            if (cancellation.isDone() || deadline - System.nanoTime() <= 0) {
+        try (Launch launch = new Launch(() -> {
+            if (control.stopRequested() != null) {
                 return null;
             }
             if (!verifyDirectories(workspace, workingDirectory)) {
                 throw new UnsafeDirectoryException();
             }
-            return starter.start(builder);
-        });
-        CodexRunReport report;
-        try {
-            CompletableFuture.anyOf(cancellation, launch).get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
-            if (!launch.isDone()) {
-                return abandonLaunch(launch, Status.CANCELLED);
-            }
-            Process process = launch.get();
+            return control.stopRequested() == null ? starter.start(builder) : null;
+        }, signalProgram)) {
+            Process process = launch.await(control);
             if (process == null) {
-                return release(ownership, CodexRunReport.withoutProcess(
-                        cancellation.isDone() ? Status.CANCELLED : Status.TIMED_OUT));
+                return release(ownership, withoutProcess(control, Status.LAUNCH_FAILED));
             }
-            report = new CodexProcess(process, signalProgram).run(prompt, threadId, deadline, cancellation,
-                    id -> remember(logicalId, new Mapping(workspace, home, id), deadline, cancellation));
+            var supervisor = new CodexProcess(process, signalProgram);
+            if (control.stopRequested() != null) {
+                supervisor.discard();
+                return abandonedLaunch(control.finish());
+            }
+            var publication = new CodexPublication(store, logicalId, workspace, home, control);
+            CodexRunReport report;
+            Publication outcome;
+            try {
+                report = supervisor.run(prompt, threadId, control, publication);
+            } finally {
+                outcome = publication.await();
+            }
+            return finishExecution(ownership, workspace, workingDirectory, control, report, outcome);
         } catch (InterruptedException exception) {
+            control.cancel();
             Thread.currentThread().interrupt();
-            return abandonLaunch(launch, Status.CANCELLED);
-        } catch (TimeoutException exception) {
-            return abandonLaunch(launch, Status.TIMED_OUT);
+            return abandonedLaunch(control.finish());
+        } catch (TimeoutException | CancellationException exception) {
+            return abandonedLaunch(control.finish());
         } catch (ExecutionException exception) {
             if (exception.getCause() instanceof UnsafeDirectoryException) {
-                return CodexRunReport.withoutProcess(Status.WORKSPACE_QUARANTINED);
+                return withoutProcess(control, Status.WORKSPACE_QUARANTINED);
             }
-            return release(ownership, CodexRunReport.withoutProcess(Status.LAUNCH_FAILED));
+            return release(ownership, withoutProcess(control, Status.LAUNCH_FAILED));
         }
-        if (report.quarantined()) {
-            return report;
-        }
-        if (!verifyDirectories(workspace, workingDirectory)) {
-            return new CodexRunReport(Status.UNSAFE_DIRECTORY, report.threadId(), report.usage(), report.exitCode(), true);
-        }
-        return release(ownership, report);
     }
 
-    private CodexRunReport abandonLaunch(CompletableFuture<Process> launch, Status reason) {
-        launch.thenAcceptAsync(process -> {
-            if (process != null) {
-                new CodexProcess(process, signalProgram).discard();
+    private CodexRunReport finishExecution(CodexOwnership ownership, CodexDirectory workspace, Path workingDirectory,
+                                           CodexRunControl control, CodexRunReport report, Publication publication) {
+        boolean directoriesChanged = !report.quarantined() && !verifyDirectories(workspace, workingDirectory);
+        Status stop = control.finish();
+        Status publicationFailure = CodexPublication.failure(publication);
+        Status status = publicationFailure;
+        if (publicationFailure == null) {
+            status = directoriesChanged ? Status.UNSAFE_DIRECTORY : report.status();
+            if (stop != null) {
+                status = stop;
             }
-        }, Thread.ofVirtual()::start);
-        return new CodexRunReport(reason, Optional.empty(), Optional.empty(), OptionalInt.empty(), true);
+        }
+        boolean quarantined = report.quarantined() || stop != null || directoriesChanged || publicationFailure != null;
+        CodexRunReport result = new CodexRunReport(status, report.threadId(), report.usage(), report.exitCode(),
+                quarantined, CodexPublication.describe(publication));
+        return quarantined ? result : release(ownership, result);
+    }
+
+    private static CodexRunReport abandonedLaunch(Status reason) {
+        return new CodexRunReport(Objects.requireNonNull(reason), Optional.empty(), Optional.empty(),
+                OptionalInt.empty(), true);
+    }
+
+    private static CodexRunReport withoutProcess(CodexRunControl control, Status status) {
+        Status stop = control.finish();
+        if (stop != null && status != Status.WORKSPACE_QUARANTINED && status != Status.PERSISTENCE_UNCERTAIN) {
+            status = stop;
+        }
+        return CodexRunReport.withoutProcess(status);
     }
 
     @FunctionalInterface
@@ -204,31 +261,6 @@ public final class CodexRunner {
     }
 
     private static final class UnsafeDirectoryException extends IOException {
-    }
-
-    private Status beforeLaunch(long deadline, CompletableFuture<Void> cancellation) {
-        if (cancelled(cancellation)) {
-            return Status.CANCELLED;
-        }
-        if (deadline - System.nanoTime() <= 0) {
-            return Status.TIMED_OUT;
-        }
-        return command.hasExecutable() ? null : Status.LAUNCH_FAILED;
-    }
-
-    private Optional<Status> remember(UUID logicalId, Mapping mapping, long deadline,
-                                      CompletableFuture<Void> cancellation) {
-        try {
-            store.revalidate();
-            return switch (store.remember(logicalId, mapping,
-                    () -> cancelled(cancellation) || deadline - System.nanoTime() <= 0)) {
-                case EXISTS -> Optional.of(Status.MAPPING_CONFLICT);
-                case UNCERTAIN -> Optional.of(Status.PERSISTENCE_UNCERTAIN);
-                case SKIPPED, DURABLE -> Optional.empty();
-            };
-        } catch (IOException exception) {
-            return Optional.of(Status.PERSISTENCE_UNCERTAIN);
-        }
     }
 
     private boolean verifyDirectories(CodexDirectory workspace, Path requestedWorkspace) {
@@ -243,22 +275,50 @@ public final class CodexRunner {
     }
 
     private static CodexRunReport release(CodexOwnership ownership, CodexRunReport report) {
-        boolean interrupted = Thread.interrupted();
         try {
             ownership.clear();
             return report;
         } catch (IOException exception) {
             return new CodexRunReport(Status.PERSISTENCE_UNCERTAIN, report.threadId(), report.usage(),
-                    report.exitCode(), true);
-        } finally {
-            if (interrupted) {
-                Thread.currentThread().interrupt();
-            }
+                    report.exitCode(), true, report.mappingPublication());
         }
     }
 
-    private static boolean cancelled(CompletableFuture<Void> cancellation) {
-        return cancellation.isDone() || Thread.currentThread().isInterrupted();
+    private static final class Launch implements AutoCloseable {
+
+        private final CompletableFuture<Process> started = new CompletableFuture<>();
+        private final CompletableFuture<Boolean> claimed = new CompletableFuture<>();
+
+        Launch(Callable<Process> starter, Path signalProgram) {
+            Thread.ofPlatform().daemon(false).name("codex-launch").start(() -> {
+                Process process;
+                try {
+                    process = starter.call();
+                } catch (Throwable exception) {
+                    started.completeExceptionally(exception);
+                    return;
+                }
+                started.complete(process);
+                if (process != null && !claimed.join()) {
+                    new CodexProcess(process, signalProgram).discard();
+                }
+            });
+        }
+
+        Process await(CodexRunControl control) throws InterruptedException, ExecutionException, TimeoutException {
+            CompletableFuture.anyOf(control.cancellation(), started).get(control.remainingNanos(), TimeUnit.NANOSECONDS);
+            if (!started.isDone()) {
+                throw new CancellationException("The Codex launch was abandoned.");
+            }
+            Process process = started.get();
+            claimed.complete(true);
+            return process;
+        }
+
+        @Override
+        public void close() {
+            claimed.complete(false);
+        }
     }
 
     public record Settings(Path executable, Path codexHome, Optional<String> model,
