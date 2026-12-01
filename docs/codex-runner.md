@@ -36,11 +36,32 @@ The runner rejects network file systems and unrecognized file system types. Excl
 
 On Linux, use ext2, ext3, ext4, XFS, Btrfs, or an overlay with trusted local backing.
 These file systems use the POSIX access ACL mask. The group mode bits limit grants to named users and groups.
-On macOS, use APFS with ownership enabled. The runner uses the system `/bin/ls -dlePq` to inspect ACLs.
-It rejects every ACL on either state directory and its resolved ancestors, including ACLs that only deny access.
-An extended attribute alone can pass. An incomplete or unexpected listing fails validation.
-Use a dedicated state path if the normal home directory has an ACL. Preserve the ACLs on system directories.
-Linux tests cover the listing parser. Run the native macOS ACL tests on the target host.
+On macOS, use APFS with ownership and extended security enabled. Both private state directories must be ACL-free.
+A trusted ancestor may be ACL-free or have exactly one explicit `group:everyone deny delete` entry, with no inheritance
+or other flags. This permits ordinary home and Documents layouts when their resolved ancestors otherwise pass validation.
+Access grants, other deny entries, additional entries, inherited entries, and unreadable ACL metadata fail validation.
+Extended attributes are independent of ACLs and can coexist with an otherwise permitted ACL.
+
+The opt-in macOS adapter requires the read-only `codex-macos-acl` helper built from `tools/codex-macos-acl.c` on a Mac
+with the Apple command-line developer tools available. The compiler is needed on the build host only.
+Set `ROSSUMWORKS_CODEX_MAC_ACL_HELPER` to the absolute path of the trusted executable before starting the Java process.
+Keep the executable and its containing directory under the control of the worker or its administrator.
+The adapter verifies the device and inode in every helper result. Missing, failed, or unexpected results fail validation.
+The helper checks local APFS metadata. The Linux adapter needs no helper. The released worker packages do not bundle it.
+
+To build the helper and run offline tests on a disposable or dedicated macOS runner with JDK 21 or later, use the following
+commands from the repository checkout in its ordinary home-relative location.
+
+```sh
+mkdir -p target
+/usr/bin/cc -O2 -Wall -Wextra -Werror -o target/codex-macos-acl tools/codex-macos-acl.c
+export ROSSUMWORKS_CODEX_MAC_ACL_HELPER="$(pwd -P)/target/codex-macos-acl"
+./mvnw -B -Dtest=CodexDirectoryTest,CodexRunnerTest,CodexSessionStoreTest,CodexRunControlTest test
+./mvnw -B '-Dtest=CodexRunnerTest#callerInterruptionSurvivesShutdown' test
+```
+
+Native results apply to the tested macOS runner and filesystem. Behaviour on the target Mac and other macOS versions
+or architectures remains unverified until those environments run the checks.
 
 The adapter compares file identities along both ancestor paths. It resolves symlinks before these checks.
 It rejects overlap with a worktree or with the other state directory. It rejects common temporary roots and the caller's temp roots.
@@ -131,8 +152,8 @@ Sources
 ## Supervised Mac smoke test
 
 Use a dedicated, local APFS parent outside temporary roots. Set `SMOKE_PARENT` to its path.
-Check ownership, mode, and `/bin/ls -dlePq` on the resolved parent and every ancestor.
-Use a path with no ACLs on its ancestors. Run the offline suite, including the native ACL fixtures.
+Use the ACL helper configured above. Check ownership, mode, and the permitted ACL policy on the resolved parent and
+every ancestor. Run the offline tests above, including the native ACL fixtures.
 Use a disposable Git worktree and an approved, isolated Codex login for the manual steps.
 Check that the host's policy preserves the read-only tool sandbox.
 The following procedure uses Java 21 and the built jar.
