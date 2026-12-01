@@ -16,23 +16,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build and exercise the helper directly
-        run: |
-          mkdir -p target
-          /usr/bin/cc -O2 -Wall -Wextra -Werror -o target/codex-macos-acl tools/codex-macos-acl.c
-          sh .github/sprint-1a/check-acl-probe.sh "$(pwd -P)/target/codex-macos-acl"
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '21'
           cache: maven
-      - name: Run the focused offline tests
+      - name: Clean the checkout before building the helper
+        run: ./mvnw -B clean
+      - name: Build and exercise the helper directly
         run: |
-          export ROSSUMWORKS_CODEX_MAC_ACL_HELPER="$(pwd -P)/target/codex-macos-acl"
-          ./mvnw -B -Dtest=CodexDirectoryTest,CodexRunnerTest,CodexSessionStoreTest,CodexRunControlTest test
+          mkdir -p target
+          /usr/bin/cc -O2 -Wall -Wextra -Werror -o target/codex-macos-acl tools/codex-macos-acl.c
+          helper="$(pwd -P)/target/codex-macos-acl"
+          sh tools/test-codex-macos-acl.sh "$helper"
+          sh .github/sprint-1a/check-acl-probe.sh "$helper"
+          echo "ROSSUMWORKS_CODEX_MAC_ACL_HELPER=$helper" >> "$GITHUB_ENV"
+      - name: Run the focused offline tests
+        run: ./mvnw -B -Dtest=CodexDirectoryTest,CodexRunnerTest,CodexSessionStoreTest,CodexRunControlTest test
       - name: Run the interruption regression on its own
         if: success() || failure()
-        run: |
-          export ROSSUMWORKS_CODEX_MAC_ACL_HELPER="$(pwd -P)/target/codex-macos-acl"
-          test -x "$ROSSUMWORKS_CODEX_MAC_ACL_HELPER"
-          ./mvnw -B '-Dtest=CodexRunnerTest#callerInterruptionSurvivesShutdown' test
+        run: ./mvnw -B '-Dtest=CodexRunnerTest#callerInterruptionSurvivesShutdown' test
