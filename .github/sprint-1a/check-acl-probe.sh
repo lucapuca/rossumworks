@@ -5,6 +5,8 @@ umask 077
 
 test "$(uname -s)" = Darwin
 test "$(id -u)" -ne 0
+probe=$1
+test -x "$probe"
 mkdir -p target
 root=$(mktemp -d "$(pwd -P)/target/sprint-1a-acl-probe.XXXXXXXX")
 cleanup() {
@@ -16,7 +18,6 @@ trap 'exit 1' HUP INT TERM
 
 sw_vers
 uname -m
-/usr/bin/cc -Wall -Wextra -Werror -o "$root/probe" .github/sprint-1a/acl-probe.c
 mkdir "$root/fixtures"
 for name in clean protective xattr both grant extra inheritance unreadable; do
     mkdir "$root/fixtures/$name"
@@ -37,13 +38,13 @@ ln -s clean "$root/fixtures/symlink"
 /bin/chmod +a# 0 'group:everyone deny readsecurity' "$root/fixtures/unreadable"
 
 expect() {
-    actual=$("$root/probe" "$root/fixtures/$1")
+    actual=$("$probe" "$root/fixtures/$1")
     printf '%s %s\n' "$1" "$actual"
-    test "$actual" = "$2"
+    test "${actual##* }" = "$2"
 }
 
 expect_unavailable() {
-    if actual=$("$root/probe" "$root/fixtures/$1"); then
+    if actual=$("$probe" "$root/fixtures/$1"); then
         printf 'Expected %s to fail, got %s\n' "$1" "$actual" >&2
         exit 1
     fi

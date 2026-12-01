@@ -16,16 +16,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: sh .github/sprint-1a/check-acl-probe.sh
+      - name: Build and exercise the helper directly
+        run: |
+          mkdir -p target
+          /usr/bin/cc -O2 -Wall -Wextra -Werror -o target/codex-macos-acl tools/codex-macos-acl.c
+          sh .github/sprint-1a/check-acl-probe.sh "$(pwd -P)/target/codex-macos-acl"
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '21'
           cache: maven
-      - name: Build the helper and run the focused offline tests
+      - name: Run the focused offline tests
         run: |
-          mkdir -p target
-          /usr/bin/cc -O2 -Wall -Wextra -Werror -o target/codex-macos-acl tools/codex-macos-acl.c
           export ROSSUMWORKS_CODEX_MAC_ACL_HELPER="$(pwd -P)/target/codex-macos-acl"
           ./mvnw -B -Dtest=CodexDirectoryTest,CodexRunnerTest,CodexSessionStoreTest,CodexRunControlTest test
       - name: Run the interruption regression on its own

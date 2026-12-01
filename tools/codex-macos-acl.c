@@ -1,6 +1,7 @@
 #include <err.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/acl.h>
@@ -22,7 +23,7 @@ static const char *classify_acl(acl_t actual)
 
     const char *result = "OTHER";
     if (expected_size == actual_size) {
-        unsigned char expected_bytes[256], actual_bytes[256];
+        _Alignas(max_align_t) unsigned char expected_bytes[256], actual_bytes[256];
         if (acl_copy_ext(expected_bytes, expected, sizeof(expected_bytes)) != expected_size
                 || acl_copy_ext(actual_bytes, actual, sizeof(actual_bytes)) != actual_size)
             err(1, "acl_copy_ext");
