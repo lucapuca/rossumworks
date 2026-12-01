@@ -59,6 +59,13 @@ static void inspect_directory(const char *path)
         err(1, "fstatx_np");
     close(directory);
 
+    /* Libc can return success after a buffer resize fails, before populating filesec. */
+    mode_t security_mode;
+    if (filesec_get_property(security, FILESEC_MODE, &security_mode) != 0)
+        err(1, "incomplete file security metadata");
+    if (security_mode != attributes.st_mode)
+        errx(1, "inconsistent file security metadata");
+
     int acl_present;
     if (filesec_query_property(security, FILESEC_ACL, &acl_present) == -1)
         err(1, "filesec_query_property");

@@ -55,6 +55,7 @@ jobs:
         run: |
           mkdir -p target
           /usr/bin/cc -O2 -Wall -Wextra -Werror -o target/codex-macos-acl tools/codex-macos-acl.c
+          sh tools/test-codex-macos-acl.sh "$(pwd -P)/target/codex-macos-acl"
           echo "ROSSUMWORKS_CODEX_MAC_ACL_HELPER=$(pwd -P)/target/codex-macos-acl" >> "$GITHUB_ENV"
 
       # The native tests start target/rossumworks, and run its self-check.

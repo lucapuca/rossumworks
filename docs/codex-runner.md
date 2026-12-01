@@ -39,7 +39,8 @@ These file systems use the POSIX access ACL mask. The group mode bits limit gran
 On macOS, use APFS with ownership and extended security enabled. Both private state directories must be ACL-free.
 A trusted ancestor may be ACL-free or have exactly one explicit `group:everyone deny delete` entry, with no inheritance
 or other flags. This permits ordinary home and Documents layouts when their resolved ancestors otherwise pass validation.
-Access grants, other deny entries, additional entries, inherited entries, and unreadable ACL metadata fail validation.
+Access grants, other deny entries, additional entries, and inherited entries fail validation. Unreadable, incomplete,
+or inconsistent security metadata also fails validation.
 Extended attributes are independent of ACLs and can coexist with an otherwise permitted ACL.
 
 The opt-in macOS adapter requires the read-only `codex-macos-acl` helper built from `tools/codex-macos-acl.c` on a Mac
@@ -56,6 +57,7 @@ commands from the repository checkout in its ordinary home-relative location.
 mkdir -p target
 /usr/bin/cc -O2 -Wall -Wextra -Werror -o target/codex-macos-acl tools/codex-macos-acl.c
 export ROSSUMWORKS_CODEX_MAC_ACL_HELPER="$(pwd -P)/target/codex-macos-acl"
+sh tools/test-codex-macos-acl.sh "$ROSSUMWORKS_CODEX_MAC_ACL_HELPER"
 ./mvnw -B -Dtest=CodexDirectoryTest,CodexRunnerTest,CodexSessionStoreTest,CodexRunControlTest test
 ./mvnw -B '-Dtest=CodexRunnerTest#callerInterruptionSurvivesShutdown' test
 ```
@@ -152,8 +154,10 @@ Sources
 ## Supervised Mac smoke test
 
 Use a dedicated, local APFS parent outside temporary roots. Set `SMOKE_PARENT` to its path.
-Use the ACL helper configured above. Check ownership, mode, and the permitted ACL policy on the resolved parent and
-every ancestor. Run the offline tests above, including the native ACL fixtures.
+If you want a clean build, run `./mvnw -o -B clean` in the disposable worktree before building the ACL helper and
+running the offline tests above. Maven clean removes the helper from `target`. Keep the configured helper in place for
+the verification and smoke test below. Check ownership, mode, and the permitted ACL policy on the resolved parent and
+every ancestor.
 Use a disposable Git worktree and an approved, isolated Codex login for the manual steps.
 Check that the host's policy preserves the read-only tool sandbox.
 The following procedure uses Java 21 and the built jar.
@@ -162,7 +166,7 @@ The following procedure uses Java 21 and the built jar.
 codex --version
 codex exec --help
 codex exec resume --help
-./mvnw -o -B clean verify
+./mvnw -o -B verify
 
 umask 077
 root="$(mktemp -d "${SMOKE_PARENT:?Set a verified APFS parent}/rossum-codex-smoke.XXXXXXXX")"
