@@ -31,7 +31,7 @@ Use one shared, private mapping directory for all worker JVMs that can run again
 Use a durable parent directory and a dedicated Codex home. The state directories must have mode `0700`.
 The worker must own them. Their ancestors must be worker or root owned and permit writes only by their owner.
 The worker trusts the file system root and checks its permissions. Keep the directory ancestors stable.
-The store needs stable identities, exclusive file locks, symbolic links, hard links, and directory synchronization.
+The store needs stable identities, exclusive file locks, hard links, and directory synchronization.
 The runner rejects network file systems and unrecognized file system types. Exclude bind mounts that hide ancestors.
 
 On Linux, use ext2, ext3, ext4, XFS, Btrfs, or an overlay with trusted local backing.
@@ -81,14 +81,19 @@ The runner passes only selected environment variables. It discards raw diagnosti
 
 ## Ownership, mapping, and recovery
 
-Before mapping lookup, the worker takes exclusive file locks for the logical UUID and the workspace identity and path.
-A competing worker exits before it can start Codex. A workspace alias cannot bypass the identity lock.
-Before launch, the worker forces the contents of one private `run-*.recovery` record.
-It makes a relative `*.active` symbolic link for each of the three ownership keys.
-It synchronizes the index entries before it publishes and synchronizes the recovery record.
-A preparation failure before record creation cannot start the CLI. Dangling indexes permit a retry.
-A record that remains after lock release quarantines all three keys. This applies after a worker crash.
-The lock files stay in place between runs.
+One dedicated store permits one execution at a time. Every cooperating JVM on the host must use that store for the same execution domain.
+Separate stores require disjoint sessions, worktrees and Codex homes. The lease covers only cooperating processes on one host.
+
+After directory validation, the runner takes an exclusive lock on the permanent `store.lock` file.
+A JVM-local guard uses the verified store identity, including for aliases. It prevents a second channel from disturbing the JVM's lock.
+A competing start or resume returns `SESSION_BUSY` immediately, even for an unrelated session and worktree.
+Under the lock, the runner checks for recovery state before mapping lookup.
+Any `*.active` or `*.recovery` entry returns `WORKSPACE_QUARANTINED`. This existing status now covers the entire store.
+
+After mapping validation, the runner synchronizes the store's parent.
+It writes and forces a private temporary file, links it to `store.recovery` without replacement, and synchronizes the store.
+Only then can it start the CLI. A failure before the link permits retry if the store has no record.
+A failure after the link leaves the record in place. Temporary files cannot authorize a launch or serve as recovery records.
 
 The process supervisor starts a separate mapping task when it sees the provider UUID.
 The task prepares a private file under ownership. The stdout reader only supplies the UUID.
@@ -108,7 +113,7 @@ The report keeps the publication result and the recovery record. A late process 
 
 The worker forces the mapping file before it creates a hard link to the final name.
 It synchronizes the directory after the link and before it confirms durability.
-A link with a failed or uncertain sync can be visible. The recovery record quarantines the session and workspace.
+A link with a failed or uncertain sync can be visible. The recovery record quarantines the entire store.
 A failed temp file deletion leaves a private file that cannot serve as a mapping.
 A successful sync is the file system's acknowledgement. The fault-injection tests do not establish power-loss guarantees.
 
@@ -117,18 +122,30 @@ Version 1 lacks a home identity. The adapter rejects it and makes no automatic m
 Keep the existing mapping on failure. Give new logical UUIDs to new sessions and separate reviews.
 The adapter accesses provider sessions through the CLI and does not inspect Codex session files.
 
-After clean completion, the worker synchronizes the store with the recovery record still present.
-It then unlinks the record as its final state change, under ownership. The dangling indexes can be reused.
-An unlink failure leaves the record and all keys quarantined. A successful unlink clears all three keys at once.
-There is no post-unlink sync. A host crash can restore a cleared record and require another recovery check.
-File system acknowledgements and offline tests do not establish physical power-loss durability on APFS.
+After confirmed process cleanup and mapping completion, the runner synchronizes the store while the record still exists.
+It unlinks the record as its final state change, then releases the lease. It keeps the lock file.
+A failed sync or unlink returns `PERSISTENCE_UNCERTAIN` and leaves the record in place.
+There is no post-unlink sync. A crash can restore a cleared record and require another inspection.
 
-For recovery, stop all worker JVMs that share the store. Read the private `run-*.recovery` record for the affected run.
-Confirm that the original CLI and its tools cannot still run. Use isolation or restart the host when this is uncertain.
-Resolve uncertain mappings before an administrator removes the single recovery record.
-The indexes can stay in place. Keep the lock files and confirmed mapping files.
-Before upgrade, stop older workers and resolve all regular `*.active` records together.
-The new runner rejects a store with regular `*.active` records because an older worker can leave a partial set.
+### Operator reconciliation
+
+1. Stop every runner that uses the store. Prevent new launches until reconciliation ends.
+2. Inspect `store.recovery`. Its version 1 JSON contains the logical UUID, owner JVM PID, and worktree and Codex home paths and identities.
+3. Identify the interrupted run. A PID can be reused. Confirm the CLI and tools have stopped. Isolate or restart the host if necessary.
+4. Check the logical UUID's mapping against the recorded directories and the expected provider thread. Preserve confirmed version 2 mappings.
+5. Resolve any conflicting or uncertain mapping before clearing the record. Keep the store quarantined if the execution or mapping remains uncertain.
+6. Remove only the reconciled record. Keep `store.lock` in place. Restart the runners.
+
+### Upgrade from an earlier revision
+
+Stop all runners before changing versions. Mixed versions use different lock files and cannot safely share a store.
+Inventory every `*.active` entry and every `run-*.recovery` file before you remove anything.
+Inspect regular records, symbolic links, dangling links, and records without an index.
+Reconcile each affected execution and mapping with the stopped-store procedure above.
+Older formats can leave incomplete index sets. A missing index alone cannot confirm cleanup.
+After reconciliation, remove the old recovery files and indexes, including dangling indexes.
+Old lock files can stay in place. The new runner leaves valid version 2 mappings intact and rejects version 1 mappings.
+Never reset quarantine by moving the execution to a different store.
 
 ## Process cleanup
 
@@ -138,9 +155,9 @@ When escalation reaches KILL, the adapter gives parents a short interval to reap
 It checks the CLI, group, observed descendants, and pipes after escalation. Each signal helper has a bounded wait after launch.
 An ordinary completed turn also requires clean process and pipe checks.
 On timeout or cancellation after launch, the report has `quarantined=true`, even when observed processes stop.
-An unconfirmed launch, unexplained exit, or failed signal check can also quarantine the workspace.
+An unconfirmed launch, unexplained exit, or failed signal check can also quarantine the store.
 For an abandoned launch, a non-daemon thread retains cleanup responsibility after the caller returns.
-The JVM waits for that thread on ordinary exit. A blocked launch can therefore delay JVM exit.
+The JVM waits for that thread on ordinary exit. A blocked launch can therefore delay JVM exit. Unresponsive filesystem operations can also keep the lease held.
 Forced JVM exit or host failure can prevent cleanup. The worker arms the recovery record before it attempts launch.
 
 Process traversal can miss a child that forks or detaches between observations. Linux parent-death signals apply to specific spawn paths.
@@ -187,8 +204,13 @@ printf '%s\n' 'Reply with the word ready.' | run_smoke start normal "$logical_id
 printf '%s\n' 'Confirm the previous reply.' | run_smoke resume normal "$logical_id" 120
 
 printf '%s\n' 'Run sleep 45 in the shell.' | run_smoke cancel cancel "$(uuidgen)" 15
+printf '%s\n' 'Reply ready.' | run_smoke start normal "$(uuidgen)" 120
+```
+
+Confirm that the store rejects the unrelated start after cancellation. Reconcile the stopped store before running the timeout check.
+
+```sh
 printf '%s\n' 'Run sleep 45 in the shell.' | run_smoke timeout timeout "$(uuidgen)" 15
-printf '%s\n' 'Reply ready.' | run_smoke start cancel "$(uuidgen)" 120
 printf '%s\n' 'Reply ready.' | run_smoke start timeout "$(uuidgen)" 120
 ```
 
@@ -197,7 +219,7 @@ Confirm the start reports `PUBLISHED` and the resume reports `NONE` for mapping 
 Confirm the effective working directory, approval policy, and denied writes to disposable sentinels inside and outside the worktree.
 Confirm that the cancellation request is accepted and the cancel and timeout reports show the requested stop.
 Inspect the reported mapping publication result. A stopped run can have a published mapping.
-Verify that the interrupted workspaces report quarantine and reject both later launches.
+Verify that both interrupted runs quarantine the entire store. Reconcile the store again before the stale-resume check.
 While supervising interruption, confirm that the shell command starts and record its PID. Check that it exits.
 Test stale resume with a disposable provider UUID that has no saved thread and a disposable copy of the mapping.
 Confirm that no new thread starts. Independent Linux and macOS re-reviews remain required.

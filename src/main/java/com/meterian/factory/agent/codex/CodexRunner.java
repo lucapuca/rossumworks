@@ -19,10 +19,10 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Runs Codex outside the worker workflow. All settings and paths come from the caller. */
 public final class CodexRunner {
@@ -36,7 +36,9 @@ public final class CodexRunner {
     private final PersistenceHook hook;
     private final Map<String, String> temporaryEnvironment;
     private final ProcessGroupLauncher launcher = ProcessGroupLauncher.createForThisSystem();
-    private final Map<UUID, CodexRunControl> runs = new ConcurrentHashMap<>();
+    private final AtomicReference<ActiveRun> activeRun = new AtomicReference<>();
+
+    private record ActiveRun(UUID logicalId, CodexRunControl control) { }
 
     public CodexRunner(Settings settings, Path mappingDirectory) throws IOException {
         this(settings, mappingDirectory, System.getenv());
@@ -73,7 +75,6 @@ public final class CodexRunner {
         if (store.directory().overlaps(home)) {
             throw new IOException("The Codex home and mapping directory overlap.");
         }
-        CodexOwnership.rejectLegacyRecords(store.directory());
         command = new CodexCommand(settings, home.path(), parentEnvironment);
     }
 
@@ -89,8 +90,8 @@ public final class CodexRunner {
 
     /** Requests a process stop. A request after publication commitment cannot prevent the mapping. */
     public boolean cancel(UUID logicalId) {
-        CodexRunControl control = runs.get(logicalId);
-        return control != null && control.cancel();
+        ActiveRun run = activeRun.get();
+        return run != null && run.logicalId().equals(logicalId) && run.control().cancel();
     }
 
     private CodexRunReport run(UUID logicalId, Path workingDirectory, String prompt, Duration timeout, boolean resume) {
@@ -100,7 +101,8 @@ public final class CodexRunner {
             throw new IllegalArgumentException("The Codex timeout must be positive.");
         }
         CodexRunControl control = new CodexRunControl(System.nanoTime() + timeoutNanos, System::nanoTime);
-        if (runs.putIfAbsent(logicalId, control) != null) {
+        var run = new ActiveRun(Objects.requireNonNull(logicalId), control);
+        if (!activeRun.compareAndSet(null, run)) {
             return CodexRunReport.withoutProcess(Status.SESSION_BUSY);
         }
         try {
@@ -112,7 +114,7 @@ public final class CodexRunner {
                     Thread.ofPlatform().daemon(false).name("codex-run")::start);
             return awaitResult(result, control);
         } finally {
-            runs.remove(logicalId, control);
+            activeRun.set(null);
         }
     }
 
@@ -143,7 +145,7 @@ public final class CodexRunner {
             if (!verifyDirectories(workspace, workingDirectory)) {
                 return withoutProcess(control, Status.UNSAFE_DIRECTORY);
             }
-            Status unavailable = ownership.acquire(logicalId, workspace);
+            Status unavailable = ownership.acquire();
             if (unavailable != null) {
                 return withoutProcess(control, unavailable);
             }
@@ -170,7 +172,7 @@ public final class CodexRunner {
             return withoutProcess(control, Status.LAUNCH_FAILED);
         }
         try {
-            ownership.arm(logicalId, workspace);
+            ownership.arm(logicalId, workspace, home);
         } catch (IOException exception) {
             return withoutProcess(control, ownership.armed() ? Status.PERSISTENCE_UNCERTAIN : Status.IO_FAILED);
         }
@@ -220,7 +222,8 @@ public final class CodexRunner {
             if (exception.getCause() instanceof UnsafeDirectoryException) {
                 return withoutProcess(control, Status.WORKSPACE_QUARANTINED);
             }
-            return release(ownership, withoutProcess(control, Status.LAUNCH_FAILED));
+            Status stop = control.finish();
+            return abandonedLaunch(stop == null ? Status.LAUNCH_FAILED : stop);
         }
     }
 

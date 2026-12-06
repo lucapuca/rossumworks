@@ -19,6 +19,10 @@ The build writes the jar to `target/rossumworks-$VERSION.jar`. Some tests show a
 The tests never use a real `claude`, a real GitHub repository, or the Anthropic API. They use fake programs
 and local git repositories.
 
+The offline Codex tests use a fake CLI and a dedicated local store. On macOS, run Maven clean before building the ACL helper.
+Build and test the helper, then export its absolute path in `ROSSUMWORKS_CODEX_MAC_ACL_HELPER` before Maven test or verify.
+The [offline runner guide](docs/codex-runner.md#directory-and-sandbox-requirements) gives the commands and APFS prerequisites.
+
 The tests of `page.js` need Node, and `PageScriptTest` runs them in `./mvnw verify`. Node is optional on a
 local machine: a build without Node skips these tests. When the variable `CI` exists, Node is necessary. Thus
 the workflow Build always runs these tests. To run the tests of `page.js` alone, use this command:
