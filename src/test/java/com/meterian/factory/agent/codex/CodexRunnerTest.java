@@ -12,6 +12,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.List;
@@ -23,7 +24,6 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.BeforeEach;
@@ -349,35 +349,32 @@ class CodexRunnerTest {
     }
 
 
-    @Test
-    void competingStartsAndResumesAcrossJvmsLoseBeforeLaunch() throws Exception {
-        for (String mode : List.of("start", "resume")) {
-            UUID id = UUID.randomUUID();
-            Path current = Files.createDirectory(workspace.resolveSibling(mode));
-            Files.writeString(current.resolve("events.jsonl"), SUCCESS);
-            if (mode.equals("resume")) {
-                assertThat(runner.start(id, current, "seed", LIMIT).status()).isEqualTo(Status.SUCCESS);
-            }
-            Files.writeString(current.resolve("block"), "");
-            Path alias = Files.createSymbolicLink(temporary.resolve(mode + "-alias"), current);
-            Process first = worker(mode, id, current, mappings);
-            try {
-                await(() -> Files.isRegularFile(current.resolve("child.pid")));
-                String owner = Files.readString(current.resolve("cli.pid"));
-                Path storeAlias = temporary.resolve("store-alias");
-                if (Files.notExists(storeAlias)) {
-                    Files.createSymbolicLink(storeAlias, mappings);
-                }
-                assertThat(workerStatus(worker(mode, id, alias, storeAlias))).isEqualTo("SESSION_BUSY");
-                assertThat(Files.readString(current.resolve("cli.pid"))).isEqualTo(owner);
-            } finally {
-                stopTestWorker(first, current);
-            }
+    @ParameterizedTest
+    @ValueSource(strings = {"start", "resume"})
+    void competingStartsAndResumesAcrossJvmsLoseBeforeLaunch(String mode) throws Exception {
+        UUID id = UUID.randomUUID();
+        Path current = Files.createDirectory(workspace.resolveSibling(mode));
+        Files.writeString(current.resolve("events.jsonl"), SUCCESS);
+        if (mode.equals("resume")) {
+            assertThat(runner.start(id, current, "seed", LIMIT).status()).isEqualTo(Status.SUCCESS);
+        }
+        Files.writeString(current.resolve("block"), "");
+        Path alias = Files.createSymbolicLink(temporary.resolve(mode + "-alias"), current);
+        Process first = worker(mode, id, current, mappings);
+        try {
+            await(() -> Files.isRegularFile(current.resolve("child.pid")));
+            String owner = Files.readString(current.resolve("cli.pid"));
+            Path storeAlias = temporary.resolve("store-alias");
+            Files.createSymbolicLink(storeAlias, mappings);
+            assertThat(workerStatus(worker(mode, id, alias, storeAlias))).isEqualTo("SESSION_BUSY");
+            assertThat(Files.readString(current.resolve("cli.pid"))).isEqualTo(owner);
+        } finally {
+            stopTestWorker(first, current);
         }
     }
 
     @Test
-    void independentJvmsRejectSessionAndWorkspaceConflictsBeforeLaunch() throws Exception {
+    void oneStoreExcludesCompetingJvmsWhileADisjointStoreCanRun() throws Exception {
         UUID logicalId = UUID.randomUUID();
         fixture("events.jsonl", SUCCESS);
         fixture("block", "");
@@ -385,13 +382,20 @@ class CodexRunnerTest {
         try {
             await(() -> Files.isRegularFile(workspace.resolve("child.pid")));
             assertOtherWorkersDoNotLaunch(logicalId, Status.SESSION_BUSY);
+            Path separateWorkspace = Files.createDirectory(temporary.resolve("disjoint-worktree"));
+            Files.writeString(separateWorkspace.resolve("events.jsonl"), SUCCESS);
+            Settings separateSettings = new Settings(settings.executable(), privateDirectory(temporary.resolve("disjoint-home")),
+                    Optional.empty(), Optional.empty());
+            var separateRunner = new CodexRunner(separateSettings, temporary.resolve("disjoint-store"));
+            assertThat(separateRunner.start(UUID.randomUUID(), separateWorkspace, "prompt", LIMIT).status())
+                    .isEqualTo(Status.SUCCESS);
         } finally {
             stopTestWorker(first, workspace);
         }
     }
 
     @Test
-    void anAbruptWorkerDeathLeavesOtherSessionsInTheWorkspaceQuarantined() throws Exception {
+    void anAbruptWorkerDeathQuarantinesTheEntireStore() throws Exception {
         UUID id = UUID.randomUUID();
         fixture("events.jsonl", threadEvent(THREAD));
         fixture("block", "");
@@ -403,6 +407,7 @@ class CodexRunnerTest {
 
             assertThat(workerStatus(worker("start", UUID.randomUUID(), workspace, mappings)))
                     .isEqualTo("WORKSPACE_QUARANTINED");
+            assertOtherWorkersDoNotLaunch(id, Status.WORKSPACE_QUARANTINED);
             Path previous = workspace.resolveSibling("previous");
             Files.move(workspace, previous);
             Files.createDirectory(workspace);
@@ -468,6 +473,10 @@ class CodexRunnerTest {
             await(() -> Files.isRegularFile(workspace.resolve("child-stopped")));
             assertThat(run).isNotDone();
             assertThat(mappings.resolve(logicalId + ".json")).doesNotExist();
+            Path alias = Files.createSymbolicLink(temporary.resolve("busy-store"), mappings);
+            var localContender = new CodexRunner(settings, alias);
+            assertThat(localContender.start(UUID.randomUUID(), workspace, "contender", LIMIT).status())
+                    .isEqualTo(Status.SESSION_BUSY);
             assertOtherWorkersDoNotLaunch(logicalId, Status.SESSION_BUSY);
         } finally {
             allowLink.countDown();
@@ -478,6 +487,73 @@ class CodexRunnerTest {
         assertThat(report.quarantined()).isTrue();
         assertThat(Files.readString(mappings.resolve(logicalId + ".json"))).contains(THREAD.toString());
         assertOtherWorkersDoNotLaunch(logicalId, Status.WORKSPACE_QUARANTINED);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Stage.class, names = {"BEFORE_LINK", "LINK"})
+    void timeoutStopsTheCliWhileMappingIoWaits(Stage pause) throws Exception {
+        CountDownLatch waiting = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        runner = new CodexRunner(settings, mappings, System.getenv(), stage -> {
+            if (stage == pause) {
+                waiting.countDown();
+                awaitRelease(release);
+            }
+        }, Path.of("/bin/kill"));
+        UUID id = UUID.randomUUID();
+        fixture("events.jsonl", threadEvent(THREAD));
+        fixture("block", "");
+        var run = CompletableFuture.supplyAsync(() -> runner.start(id, workspace, "prompt", Duration.ofSeconds(3)));
+        try {
+            assertThat(waiting.await(5, TimeUnit.SECONDS)).isTrue();
+            await(() -> Files.isRegularFile(workspace.resolve("child-stopped")));
+            assertThat(run).isNotDone();
+            assertThat(mappings.resolve(id + ".json")).doesNotExist();
+        } finally {
+            release.countDown();
+        }
+        CodexRunReport report = run.get(10, TimeUnit.SECONDS);
+        assertThat(report.status()).isEqualTo(Status.TIMED_OUT);
+        boolean committed = pause == Stage.LINK;
+        assertThat(report.mappingPublication()).isEqualTo(committed ? MappingPublication.PUBLISHED : MappingPublication.NONE);
+        assertThat(Files.exists(mappings.resolve(id + ".json"))).isEqualTo(committed);
+        assertThat(mappings.resolve("store.recovery")).isRegularFile();
+    }
+
+    @Test
+    void establishesRecoveryBeforeLaunchAndClearsOnlyTheRecordAfterCompletion() throws Exception {
+        UUID id = UUID.randomUUID();
+        Path record = mappings.resolve("store.recovery");
+        runner = new CodexRunner(settings, mappings, System.getenv(), stage -> { }, Path.of("/bin/kill"), builder -> {
+            String contents = Files.readString(record);
+            if (!contents.contains(id.toString()) || !contents.contains(workspace.toString())) {
+                throw new IOException("Missing recovery identity.");
+            }
+            return builder.start();
+        });
+        fixture("events.jsonl", SUCCESS);
+        assertThat(start(id).status()).isEqualTo(Status.SUCCESS);
+        assertThat(record).doesNotExist();
+        Path lock = mappings.resolve("store.lock");
+        var originalLock = Files.readAttributes(lock, BasicFileAttributes.class).fileKey();
+        assertThat(workerStatus(worker("resume", id, workspace, mappings))).isEqualTo("SUCCESS");
+        assertThat(Files.readAttributes(lock, BasicFileAttributes.class).fileKey())
+                .isEqualTo(originalLock);
+        try (var files = Files.list(mappings)) {
+            assertThat(files.map(path -> path.getFileName().toString())).containsExactlyInAnyOrder("store.lock", id + ".json");
+        }
+    }
+
+    @Test
+    void anUnconfirmedStartRetainsTheRecoveryRecord() throws Exception {
+        runner = new CodexRunner(settings, mappings, System.getenv(), stage -> { }, Path.of("/bin/kill"), builder -> {
+            throw new IOException("No confirmed process handle.");
+        });
+        CodexRunReport report = start(UUID.randomUUID());
+        assertThat(report.status()).isEqualTo(Status.LAUNCH_FAILED);
+        assertThat(report.quarantined()).isTrue();
+        assertThat(newRunner().start(UUID.randomUUID(), workspace, "retry", LIMIT).status())
+                .isEqualTo(Status.WORKSPACE_QUARANTINED);
     }
 
     @Test
@@ -619,15 +695,9 @@ class CodexRunnerTest {
         assertThat(newRunner().resume(id, workspace, "continue", LIMIT).status()).isEqualTo(Status.WORKSPACE_QUARANTINED);
     }
 
-    @ParameterizedTest
-    @EnumSource(value = Stage.class, names = {"PREPARE_RECOVERY_INDEX", "SYNC_RECOVERY_INDEXES"})
-    void failedIndexPreparationNeverArmsTheRecoveryRecordOrLaunchesTheCli(Stage failure) throws Exception {
-        var indexes = new AtomicInteger();
-        runner = new CodexRunner(settings, mappings, System.getenv(), stage -> {
-            if (stage == failure && (stage != Stage.PREPARE_RECOVERY_INDEX || indexes.incrementAndGet() == 2)) {
-                throw new IOException("Injected index preparation failure.");
-            }
-        }, Path.of("/bin/kill"));
+    @Test
+    void aFailureForcingRecoveryContentsPreventsLaunchAndPermitsRetry() throws Exception {
+        runner = failingPersistence(Stage.FORCE_RECOVERY_CONTENTS);
         UUID logicalId = UUID.randomUUID();
         fixture("events.jsonl", SUCCESS);
 
@@ -641,17 +711,28 @@ class CodexRunnerTest {
         assertThat(workerStatus(worker("start", UUID.randomUUID(), workspace, mappings))).isEqualTo("SUCCESS");
     }
 
-    @Test
-    void aPartialLegacyRecoverySetRequiresOfflineRecoveryBeforeUpgrade() throws Exception {
-        Files.writeString(mappings.resolve("session-" + UUID.randomUUID() + ".active"), "legacy");
-
-        assertThatThrownBy(this::newRunner).isInstanceOf(IOException.class).hasMessageContaining("legacy");
+    @ParameterizedTest
+    @ValueSource(strings = {"regular-index", "dangling-index", "orphan-record", "linked-record"})
+    void legacyRecoveryRequiresStoppedStoreReconciliation(String state) throws Exception {
+        Path index = mappings.resolve("workspace-unused.active");
+        Path record = mappings.resolve("run-" + UUID.randomUUID() + ".recovery");
+        if (state.equals("regular-index")) {
+            Files.writeString(index, "legacy");
+        }
+        if (state.equals("orphan-record") || state.equals("linked-record")) {
+            Files.writeString(record, "legacy");
+        }
+        if (state.equals("dangling-index") || state.equals("linked-record")) {
+            Files.createSymbolicLink(index, record.getFileName());
+        }
+        assertThat(start(UUID.randomUUID()).status()).isEqualTo(Status.WORKSPACE_QUARANTINED);
         assertThat(workspace.resolve("cli.pid")).doesNotExist();
+        assertThat(mappings.resolve("store.recovery")).doesNotExist();
     }
 
     @ParameterizedTest
     @EnumSource(value = Stage.class, names = {"SYNC_RECOVERY_RECORD", "CLEAR_RECOVERY_RECORD"})
-    void aRecoveryFailureKeepsBothOwnershipKeysFencedUntilTheRecordIsRemoved(Stage stage) throws Exception {
+    void aRecoveryFailureBlocksTheStoreUntilTheOperatorRemovesTheRecord(Stage stage) throws Exception {
         runner = failingPersistence(stage);
         UUID logicalId = UUID.randomUUID();
         fixture("events.jsonl", SUCCESS);
@@ -665,13 +746,9 @@ class CodexRunnerTest {
                 .isEqualTo(reachedCli ? MappingPublication.PUBLISHED : MappingPublication.NONE);
         assertThat(Files.exists(workspace.resolve("cli.pid"))).isEqualTo(reachedCli);
         assertOtherWorkersDoNotLaunch(logicalId, Status.WORKSPACE_QUARANTINED);
-        List<Path> records;
-        try (var files = Files.list(mappings)) {
-            records = files.filter(path -> path.getFileName().toString().endsWith(".recovery")).toList();
-        }
-        assertThat(records).hasSize(1);
-        assertThat(mappings.resolve("session-" + logicalId + ".active")).isSymbolicLink();
-        Files.delete(records.getFirst());
+        Path record = mappings.resolve("store.recovery");
+        assertThat(Files.readString(record)).contains(logicalId.toString(), workspace.toString(), home.toString());
+        Files.delete(record);
 
         assertThat(workerStatus(worker(reachedCli ? "resume" : "start", logicalId, workspace, mappings)))
                 .isEqualTo("SUCCESS");
@@ -813,6 +890,7 @@ class CodexRunnerTest {
         String original = Files.exists(cliPid) ? Files.readString(cliPid) : null;
 
         assertThat(workerStatus(worker("start", logicalId, separateWorkspace, mappings))).isEqualTo(status.name());
+        assertThat(workerStatus(worker("start", UUID.randomUUID(), separateWorkspace, mappings))).isEqualTo(status.name());
         assertThat(separateWorkspace.resolve("cli.pid")).doesNotExist();
         assertThat(workerStatus(worker("start", UUID.randomUUID(), alias, mappings))).isEqualTo(status.name());
         if (original == null) {
