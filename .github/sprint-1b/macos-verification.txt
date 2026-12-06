@@ -1,0 +1,43 @@
+Sprint 1B | Hosted macOS verification
+Implementation commit f65f130f592dc360147340b63cae27580763d621
+Tested commit 524e95121e625cc3d954ce57a2bc51e9fe0fa94f
+Run https://github.com/lucapuca/rossumworks/actions/runs/47709551446
+Job https://github.com/lucapuca/rossumworks/actions/runs/47709551446/job/146271783074
+
+The following paths are the entire diff from implementation to tested commit.
+A .github/sprint-1a/acl-probe.c
+A .github/sprint-1a/check-acl-probe.sh
+A .github/workflows/sprint-1a-macos-probe.yml
+
+All three files match the previous probe commit 003c1c7506ecc589f8313a25b98543e0fe8c883d.
+All other tracked inputs, including the sources, tests, native helper and Maven wrapper, match the delivered revision.
+
+Clean, native helper checks, focused suite and isolated regression each exited 0.
+./mvnw -B clean
+mkdir -p target
+/usr/bin/cc -O2 -Wall -Wextra -Werror -o target/codex-macos-acl tools/codex-macos-acl.c
+helper="$(pwd -P)/target/codex-macos-acl"
+sh tools/test-codex-macos-acl.sh "$helper"
+sh .github/sprint-1a/check-acl-probe.sh "$helper"
+echo "ROSSUMWORKS_CODEX_MAC_ACL_HELPER=$helper" >> "$GITHUB_ENV"
+./mvnw -B -Dtest=CodexDirectoryTest,CodexRunnerTest,CodexSessionStoreTest,CodexRunControlTest test
+./mvnw -B '-Dtest=CodexRunnerTest#callerInterruptionSurvivesShutdown' test
+
+Selected original log lines from the hosted job follow.
+2026-12-06T22:21:10.3300940Z Version: 20261111.635
+2026-12-06T22:21:10.3309350Z Image: macos-26-arm64
+2026-12-06T22:21:10.3309720Z Version: 20261130.0538.1
+2026-12-06T22:21:23.7962110Z [INFO] BUILD SUCCESS
+2026-12-06T22:21:26.3165650Z stat-fixture: incomplete file security metadata: No such file or directory
+2026-12-06T22:21:26.3228960Z stat-fixture: inconsistent file security metadata
+2026-12-06T22:21:26.3278660Z Populated security metadata without an ACL passed
+2026-12-06T22:21:26.3347740Z Populated security metadata with the protective ACL passed
+2026-12-06T22:22:29.3339850Z [INFO] Tests run: 60, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 52.69 s -- in com.meterian.factory.agent.codex.CodexRunnerTest
+2026-12-06T22:22:29.3520700Z [INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.006 s -- in com.meterian.factory.agent.codex.CodexRunControlTest
+2026-12-06T22:22:29.6659620Z [INFO] Tests run: 11, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.374 s -- in com.meterian.factory.agent.codex.CodexDirectoryTest
+2026-12-06T22:22:29.8028950Z [INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.131 s -- in com.meterian.factory.agent.codex.CodexSessionStoreTest
+2026-12-06T22:22:29.8595720Z [INFO] Tests run: 79, Failures: 0, Errors: 0, Skipped: 0
+2026-12-06T22:22:29.8757110Z [INFO] BUILD SUCCESS
+2026-12-06T22:22:34.6424830Z [INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.187 s -- in com.meterian.factory.agent.codex.CodexRunnerTest
+2026-12-06T22:22:34.6545860Z [INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0
+2026-12-06T22:22:34.6558440Z [INFO] BUILD SUCCESS
